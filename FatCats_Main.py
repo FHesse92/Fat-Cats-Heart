@@ -21,7 +21,12 @@ Install (Python 3.9+):
     pip install SimpleITK imageio imageio-ffmpeg opencv-python
     (plus TensorFlow/Keras - only needed for step 2)
 
+Slots: the app holds up to two datasets, slot A and slot B. Each has its own results folder and
+optionally its own images, so the slots can be two models on one patient (slot-B image folders blank)
+or two different patients. Set names and folders on the Setup tab.
+
 Step 2 contains its own FCN model and helpers (needs TensorFlow). Alternatively it can use
+PULSE (needs PyTorch and: pip install transformers ; weights folder set on the Setup tab).
 CineMA (needs PyTorch and: pip install git+https://github.com/mathpluscode/CineMA ; the weights
 download from Hugging Face on first use).
 """
@@ -33,6 +38,8 @@ import sys
 import traceback
 
 from pathlib import Path
+
+from scipy.ndimage import binary_dilation, label as label_regions
 
 from PyQt5.QtCore import QObject, QSettings, QThread, Qt, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap
@@ -66,8 +73,13 @@ DEFAULTS = {
     "reorg_dir": _BASE + r"\Data\PostProcessed_ByAxis_ByPhase_Data",
     "grid_dir": _BASE + r"\Data\LV_3D_Grid",
     "grid_dir_b": _BASE + r"\Data\LV_3D_Grid_B",
+    "name_a": "Result A",
+    "name_b": "Result B",
+    "raw_dir_b": "",    # blank = the same images as slot A (comparing two models on one patient)
+    "reorg_dir_b": "",  # blank = the same re-organised folder as slot A
     "outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_o.h5",
     "inner_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_i.h5",
+    "pulse_weights": _BASE + r"\Software\PULSE\checkpoints\folds_vdino",
     "gpu": "",
 }
 
@@ -82,6 +94,38 @@ RESULT_KEYS = ("A", "B")  # two segmentation results that can be compared side b
 
 
 RESULT_LABELS = {"A": "Result A (main folder)", "B": "Result B (comparison folder)"}
+
+
+# The two slots. Each slot has its own result folder and, optionally, its own images, so the
+# slots can hold two models on ONE patient (leave the slot-B image folders blank) or TWO patients.
+# These helpers accept any object with the Context attributes and fall back to slot A.
+
+
+def slot_name(ctx, key):
+    """Display name of a slot, set on the Setup tab."""
+    return (str(getattr(ctx, "name_" + key.lower(), "") or "").strip()) or f"Result {key}"
+
+
+def slot_raw(ctx, key):
+    """Raw DICOM folder of a slot (slot B falls back to slot A when left blank)."""
+    own = str(getattr(ctx, "raw_dir_b", "") or "").strip() if key == "B" else ""
+    return own or str(getattr(ctx, "raw_dir", ""))
+
+
+def slot_reorg(ctx, key):
+    """Re-organised output folder of a slot (slot B falls back to slot A when left blank)."""
+    own = str(getattr(ctx, "reorg_dir_b", "") or "").strip() if key == "B" else ""
+    return own or str(getattr(ctx, "reorg_dir", ""))
+
+
+def _same_folder(a, b):
+    import os
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
+def same_patient(ctx):
+    """True when both slots read the same images (so they hold two segmentations of one patient)."""
+    return _same_folder(slot_raw(ctx, "A"), slot_raw(ctx, "B"))
 
 
 # ============================================================
@@ -253,7 +297,60 @@ def shared_phases(phases_by_result):
     return sorted(set.intersection(*available))
 
 
-def load_phase(grid_dir, phase_index):
+STRAY_BRIDGE_PX = 3  # slices whose masks lie within this many pixels count as the same structure
+
+
+def split_lv_and_stray(labels, outer, inner, bridge_px=STRAY_BRIDGE_PX):
+    """Separate the LV from masks that belong to something else (RV, liver, noise ...).
+
+    The LV is the largest structure: masks are grouped per slice (8-connected), and masks on
+    neighbouring slices are joined when they lie within `bridge_px` pixels of each other, which
+    tolerates small shifts between breath-holds. Everything outside the largest group is 'stray'.
+    Returns (outer_lv, inner_lv, stray) as boolean (z, y, x) volumes."""
+    outer = np.asarray(outer) > 0
+    inner = np.asarray(inner) > 0
+    base = outer | inner | (np.asarray(labels) > 0)
+    if not base.any():
+        return outer, inner, np.zeros_like(base)
+
+    structure = np.ones((3, 3), dtype=bool)
+    per_slice, offset = [], 0
+    for plane in base:
+        regions, count = label_regions(plane, structure=structure)
+        regions = np.where(regions > 0, regions + offset, 0)
+        per_slice.append(regions)
+        offset += count
+    if offset <= 1:
+        return outer, inner, np.zeros_like(base)
+
+    parent = list(range(offset + 1))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for k in range(len(per_slice) - 1):
+        for region in np.unique(per_slice[k]):
+            if region == 0:
+                continue
+            grown = binary_dilation(per_slice[k] == region, structure=structure,
+                                    iterations=max(int(bridge_px), 1))
+            for other in np.unique(per_slice[k + 1][grown]):
+                if other > 0:
+                    parent[find(int(region))] = find(int(other))
+
+    stack = np.stack(per_slice, axis=0)
+    roots = np.array([find(i) for i in range(offset + 1)])
+    group = roots[stack]
+    group[stack == 0] = 0
+    sizes = np.bincount(group[group > 0])
+    keep = group == int(np.argmax(sizes))
+    return outer & keep, inner & keep, base & ~keep
+
+
+def load_phase(grid_dir, phase_index, remove_stray=True):
     npz_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / NPZ_FILENAME
     if not npz_file.is_file():
         raise FileNotFoundError(npz_file)
@@ -278,8 +375,15 @@ def load_phase(grid_dir, phase_index):
     if not (labels.shape == outer.shape == inner.shape == x.shape == y.shape == z.shape):
         raise ValueError("NPZ arrays have incompatible dimensions.")
 
+    if remove_stray:
+        outer, inner, stray = split_lv_and_stray(labels, outer, inner)
+        labels = np.where(stray, 0, labels).astype(labels.dtype)
+    else:
+        stray = np.zeros(outer.shape, dtype=bool)
+
     return {
-        "labels": labels,
+        "labels": labels,  # LV only (1 myocardium, 2 cavity); stray masks are in "stray"
+        "stray": stray,    # masks that are not part of the LV, shown in step 3 but never meshed
         "outer": outer,
         "inner": inner,
         "myocardium": outer & ~inner,
@@ -291,14 +395,13 @@ def load_phase(grid_dir, phase_index):
     }
 
 
-def detect_ed_phase(grid_dir, phases):
-    """ED = phase with the largest cyclically smoothed LV cavity volume.
+def cavity_volumes(grid_dir, phases):
+    """LV cavity volume (mm^3) of every phase, stray masks excluded.
 
-    Returns (ed_phase, volumes_mm3, smoothed_mm3). Voxel volume is taken from the
-    first phase's coordinate grid (slice geometry is identical across phases)."""
+    The voxel volume is taken from the first phase's coordinate grid (slice geometry is identical
+    across the phases of one scan)."""
     if not phases:
-        raise ValueError("No phases available for end-diastole detection.")
-
+        raise ValueError("No phases available.")
     first = load_phase(grid_dir, phases[0])
     sx, sy, sz = calculate_voxel_spacing(first["x"], first["y"], first["z"])
     voxel_volume = sx * sy * sz
@@ -307,19 +410,157 @@ def detect_ed_phase(grid_dir, phases):
     for phase in phases:
         path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
         with np.load(path, allow_pickle=False) as data:
-            cavity = data["inner_mask"] > 0 if "inner_mask" in data else data["labels"] == 2
-            counts.append(int(np.count_nonzero(cavity)))
+            labels = data["labels"]
+            outer = data["outer_mask"] if "outer_mask" in data else labels > 0
+            inner = data["inner_mask"] if "inner_mask" in data else labels == 2
+            counts.append(int(np.count_nonzero(split_lv_and_stray(labels, outer, inner)[1])))
+    return np.asarray(counts, dtype=np.float64) * voxel_volume
 
-    volumes = np.asarray(counts, dtype=np.float64) * voxel_volume
-    if not np.any(volumes > 0):
-        raise RuntimeError("All LV cavity volumes are zero; check the segmentation.")
 
-    smooth = (
+def smooth_cyclic(volumes):
+    """Binomial smoothing that wraps around (the cardiac cycle is periodic)."""
+    volumes = np.asarray(volumes, dtype=np.float64)
+    return (
         np.roll(volumes, 2) + 4.0 * np.roll(volumes, 1)
         + 6.0 * volumes + 4.0 * np.roll(volumes, -1)
         + np.roll(volumes, -2)
     ) / 16.0
+
+
+def detect_ed_phase(grid_dir, phases):
+    """ED = phase with the largest cyclically smoothed LV cavity volume.
+
+    Returns (ed_phase, volumes_mm3, smoothed_mm3)."""
+    if not phases:
+        raise ValueError("No phases available for end-diastole detection.")
+    volumes = cavity_volumes(grid_dir, phases)
+    if not np.any(volumes > 0):
+        raise RuntimeError("All LV cavity volumes are zero; check the segmentation.")
+    smooth = smooth_cyclic(volumes)
     return int(phases[int(np.argmax(smooth))]), volumes, smooth
+
+
+# ============================================================
+# MATCHING CARDIAC PHASES BETWEEN TWO PATIENTS
+# ============================================================
+
+PHASE_MATCH_MODES = (
+    ("landmarks", "ED / ES landmarks (recommended)"),
+    ("time", "Trigger time (ms)"),
+    ("number", "Phase number"),
+)
+
+
+def cycle_positions(volumes):
+    """Position of every phase in the cardiac cycle from the cavity-volume curve.
+
+    0 = end diastole (largest volume), 1 = end systole (smallest), 2 = back at ED (exclusive):
+    systole (ED -> ES) and diastole (ES -> ED) are each stretched to length 1, so patients with
+    different heart rates or phase counts line up. Returns (positions, ed_index, es_index);
+    indices are positions in the phase list. A flat or empty curve falls back to even spacing."""
+    volumes = np.asarray(volumes, dtype=np.float64)
+    n = len(volumes)
+    even = np.arange(n) * 2.0 / max(n, 1)
+    if n < 3 or not np.any(volumes > 0):
+        return even, 0, 0
+    smooth = smooth_cyclic(volumes)
+    ed, es = int(np.argmax(smooth)), int(np.argmin(smooth))
+    systole = (es - ed) % n
+    if systole == 0:
+        return even, ed, es
+    diastole = n - systole
+    positions = np.empty(n)
+    for i in range(n):
+        d = (i - ed) % n
+        positions[i] = d / systole if d <= systole else 1.0 + (d - systole) / diastole
+    return positions, ed, es
+
+
+def nearest_cycle_index(position, positions):
+    """Index of the phase whose cycle position is closest to `position` (the cycle wraps at 2)."""
+    positions = np.asarray(positions, dtype=np.float64)
+    distance = np.abs(positions - position) % 2.0
+    return int(np.argmin(np.minimum(distance, 2.0 - distance)))
+
+
+def phase_times(grid_dir, phases):
+    """Trigger time (ms after the R wave) of every phase: the median over its slices, or None."""
+    times = []
+    for phase in phases:
+        path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
+        with np.load(path, allow_pickle=False) as data:
+            if "trigger_times_ms" not in data:
+                return None
+            values = np.asarray(data["trigger_times_ms"], dtype=np.float64)
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            return None
+        times.append(float(np.median(values)))
+    return np.asarray(times)
+
+
+class PhaseMatcher:
+    """Finds the phase of patient B that corresponds to a phase of patient A.
+
+    Modes: 'landmarks' (same position between ED and ES / ES and ED), 'time' (nearest trigger
+    time) and 'number' (same phase number, or the nearest available one). Curves are cached per
+    result folder; call clear() when the data on disk may have changed."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.cache = {}
+        self.notes = []
+
+    def clear(self):
+        self.cache = {}
+        self.notes = []
+
+    def _info(self, key, phases):
+        folder = str(self.ctx.result_dir(key))
+        token = (folder, tuple(phases))
+        if token not in self.cache:
+            volumes = cavity_volumes(folder, phases)
+            positions, ed, es = cycle_positions(volumes)
+            self.cache[token] = {"volumes": volumes, "positions": positions, "ed": ed, "es": es,
+                                 "times": phase_times(folder, phases), "phases": list(phases)}
+        return self.cache[token]
+
+    def partner(self, mode, phase_a, phases_a, phases_b):
+        """Phase number of B matching `phase_a` of A."""
+        phases_a, phases_b = list(phases_a), list(phases_b)
+        if phase_a not in phases_a:
+            raise ValueError(f"Phase {phase_a} is not available in slot A.")
+        i = phases_a.index(phase_a)
+        if mode == "landmarks":
+            a, b = self._info("A", phases_a), self._info("B", phases_b)
+            return phases_b[nearest_cycle_index(a["positions"][i], b["positions"])]
+        if mode == "time":
+            a, b = self._info("A", phases_a), self._info("B", phases_b)
+            if a["times"] is None or b["times"] is None:
+                raise ValueError("Trigger times are missing in the segmentation files; choose "
+                                 "another way to match phases.")
+            return phases_b[int(np.argmin(np.abs(b["times"] - a["times"][i])))]
+        if mode == "number":
+            return phase_a if phase_a in phases_b else min(phases_b, key=lambda p: abs(p - phase_a))
+        raise ValueError(f"Unknown phase matching mode: {mode!r}")
+
+    def table(self, mode, phases_a, phases_b, name_a="A", name_b="B"):
+        """Plain-text table: every phase of A, its partner in B, and both cavity volumes."""
+        a, b = self._info("A", phases_a), self._info("B", phases_b)
+        lines = [f"ED (largest cavity): {name_a} phase {phases_a[a['ed']]:02d}, "
+                 f"{name_b} phase {phases_b[b['ed']]:02d}",
+                 f"ES (smallest cavity): {name_a} phase {phases_a[a['es']]:02d}, "
+                 f"{name_b} phase {phases_b[b['es']]:02d}", "",
+                 f"{name_a[:12]:>12} {'vol mL':>8}   {name_b[:12]:>12} {'vol mL':>8}   cycle position A / B"]
+        for i, phase in enumerate(phases_a):
+            partner = self.partner(mode, phase, phases_a, phases_b)
+            j = phases_b.index(partner)
+            mark_a = " ED" if i == a["ed"] else " ES" if i == a["es"] else ""
+            mark_b = " ED" if j == b["ed"] else " ES" if j == b["es"] else ""
+            lines.append(f"{phase:>9d}{mark_a:<3} {a['volumes'][i] / 1000.0:8.1f}   "
+                         f"{partner:>9d}{mark_b:<3} {b['volumes'][j] / 1000.0:8.1f}   "
+                         f"{a['positions'][i]:.2f} / {b['positions'][j]:.2f}")
+        return "\n".join(lines)
 
 
 def stored_reference_phase(grid_dir, phases):
@@ -366,13 +607,24 @@ def path_row(line_edit, choose_dir=True, file_filter="All Files (*.*)", on_chang
 
 class SetupTab(QWidget):
     FIELDS = (
-        ("raw_dir", "Raw CMRI DICOM folder", True),
-        ("reorg_dir", "Re-organised output folder", True),
-        ("grid_dir", "Result A folder: LV 3D grid (segmentation + displacement)", True),
-        ("grid_dir_b", "Result B folder: second segmentation, for comparison (optional)", True),
-        ("outer_weights", "Outer-contour weights (.h5)", False),
-        ("inner_weights", "Inner-contour weights (.h5)", False),
+        ("name_a", "Patient A Name (e.g. Patient 1, or the Model)", None),
+        ("raw_dir", "Raw CMRI DICOM Folder", True),
+        ("reorg_dir", "Re-organised CMRI DICOM Folder", True),
+        ("grid_dir", "Results Folder: Geometry and Displacement", True),
+        ("name_b", "Patient B Name (Optional - Same as Patient A if Blank)", None),
+        ("raw_dir_b", "Raw CMRI DICOM Folder", True),
+        ("reorg_dir_b", "Re-organised CMRI DICOM Folder", True),
+        ("grid_dir_b", "Results Folder: Geometry and Displacement", True),
+        ("outer_weights", "Outer-Contour Weights (.h5)", False),
+        ("inner_weights", "Inner-Contour Weights (.h5)", False),
+        ("pulse_weights", "Weights (Fold_*/best_model.pth)", True),
     )
+
+    MODEL_OF = {"outer_weights": "FCN", "inner_weights": "FCN", "pulse_weights": "PULSE"}
+    INDENTED = ("outer_weights", "inner_weights", "pulse_weights", "raw_dir", "reorg_dir", "grid_dir", "raw_dir_b", "reorg_dir_b", "grid_dir_b")
+    PATIENT_OF = {"name_a": "A", "raw_dir": "A", "reorg_dir": "A", "grid_dir": "A",
+                  "name_b": "B", "raw_dir_b": "B", "reorg_dir_b": "B", "grid_dir_b": "B"}
+    MODEL_KEYS = ("outer_weights", "inner_weights", "pulse_weights")  # go in the AI model box
 
     def __init__(self, ctx):
         super().__init__()
@@ -384,23 +636,67 @@ class SetupTab(QWidget):
         title.setStyleSheet("font-size: 26px; font-weight: bold;")
         layout.addWidget(title)
         layout.addWidget(QLabel(
-            "Cardiac MRI left-ventricle pipeline: re-organise  \u2192  segment  \u2192  compare  "
-            "\u2192  displacement  \u2192  3D viewer.\nFolders are saved automatically and "
-            "shared by every tab."))
+            "Cardiac MRI heart analysis pipeline: Re-Organise -> Segment -> Compare in 2D -> "
+            "Displacement -> Compare in 3D\nFolders are saved automatically and shared by "
+            "every tab."))
 
-        box = QGroupBox("Folders and model files")
-        form = QFormLayout(box)
+        # two separate orange boxes: folders (slot A name first) and AI model files
+        folder_box = QGroupBox("Folder Specification")
+        folder_box.setObjectName("orangeBox")
+        folder_form = QFormLayout(folder_box)
+        model_box = QGroupBox("AI Model Specification")
+        model_box.setObjectName("orangeBox")
+        model_form = QFormLayout(model_box)
+        headers = []
+        shown_models = set()
         for key, label, is_dir in self.FIELDS:
+            form = model_form if key in self.MODEL_KEYS else folder_form
+            if key == "pulse_weights":
+                # CineMA needs no path: its weights come from the Hugging Face cache
+                cinema_header = QLabel("CineMA")
+                headers.append(cinema_header)
+                form.addRow(cinema_header)
+                cinema_caption = QLabel("Weights")
+                cinema_caption.setIndent(28)
+                cinema_info = QLineEdit("After first use, cache has the weights indefinitely")
+                cinema_info.setReadOnly(True)
+                cinema_info.setEnabled(False)  # greyed out: nothing to set here
+                cinema_info.setToolTip("CineMA loads its weights from the Hugging Face cache by "
+                                       "itself; the first run downloads them if they are missing.")
+                form.addRow(cinema_caption, cinema_info)
+            if key in self.MODEL_OF and self.MODEL_OF[key] not in shown_models:
+                shown_models.add(self.MODEL_OF[key])  # model name above its indented settings
+                header = QLabel(self.MODEL_OF[key])
+                headers.append(header)
+                form.addRow(header)
             edit = QLineEdit(getattr(ctx, key))
             edit.editingFinished.connect(lambda k=key: self.commit(k))
             self.edits[key] = edit
-            form.addRow(label, path_row(edit, choose_dir=is_dir,
-                                        file_filter="Keras weights (*.h5);;All Files (*.*)"))
+            caption = QLabel(label)
+            if key in self.INDENTED:  # the folders sit under their patient's name
+                caption.setIndent(28)
+            if is_dir is None:  # plain text
+                form.addRow(caption, edit)
+                continue
+            form.addRow(caption, path_row(edit, choose_dir=is_dir,
+                                          file_filter="Keras weights (*.h5);;All Files (*.*)"))
         self.gpu_edit = QLineEdit(ctx.gpu)
-        self.gpu_edit.setPlaceholderText("blank = TensorFlow default (applies before TensorFlow loads)")
+        self.gpu_edit.setPlaceholderText("If left blank, GPU automatically chosen")
         self.gpu_edit.editingFinished.connect(lambda: self.commit("gpu"))
-        form.addRow("CUDA device index", self.gpu_edit)
-        layout.addWidget(box)
+        gpu_caption = QLabel("CUDA Device Index")
+        headers.append(gpu_caption)  # bold, like the model names
+        model_form.addRow(gpu_caption, self.gpu_edit)
+        for box in (folder_box, model_box):
+            # bold box titles; the rows inside keep the normal font
+            bold = QApplication.font()
+            bold.setBold(True)
+            box.setFont(bold)
+            for child in box.findChildren(QWidget):
+                child.setFont(QApplication.font())
+        for header in headers:
+            header.setFont(bold)
+        layout.addWidget(folder_box)
+        layout.addWidget(model_box)
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -414,21 +710,35 @@ class SetupTab(QWidget):
     def commit(self, key):
         widget = self.gpu_edit if key == "gpu" else self.edits[key]
         self.ctx.set(key, widget.text().strip())
-        if key in ("grid_dir", "grid_dir_b"):
+        if key in ("grid_dir", "grid_dir_b", "name_a", "name_b", "raw_dir_b"):
             self.ctx.grid_changed.emit()
         self.recheck(emit=False)
 
     def recheck(self, emit=True):
         lines = []
+        optional = ("grid_dir_b", "pulse_weights", "raw_dir_b", "reorg_dir_b")
         for key, label, is_dir in self.FIELDS:
-            path = Path(getattr(self.ctx, key))
+            if is_dir is None:
+                continue
+            value = str(getattr(self.ctx, key)).strip()
+            who = (f"Patient {self.PATIENT_OF[key]}: " if key in self.PATIENT_OF
+                   else f"{self.MODEL_OF[key]}: " if key in self.MODEL_OF else "")
+            if key in ("raw_dir_b", "reorg_dir_b") and not value:
+                lines.append(f"\u2013  {who}{label.split(' (')[0]}  (blank: slot B uses slot A's)")
+                continue
+            if not value:
+                lines.append(f"{'\u2013' if key in optional else '\u2718'}  {who}{label.split(' (')[0]}")
+                continue
+            path = Path(value)
             ok = path.is_dir() if is_dir else path.is_file()
-            mark = "\u2714" if ok else ("\u2013" if key == "grid_dir_b" else "\u2718")
-            lines.append(f"{mark}  {label}")
+            mark = "\u2714" if ok else ("\u2013" if key in optional else "\u2718")
+            lines.append(f"{mark}  {who}{label.split(' (')[0]}")
+        lines.append("\nSlots hold: " + ("two results of ONE patient (same images)"
+                                         if same_patient(self.ctx) else "TWO different patients"))
         for key in RESULT_KEYS:
             folder = Path(self.ctx.result_dir(key))
             phases = list_phases(folder) if folder.is_dir() else []
-            lines.append(f"\nSegmented phases found in result {key}: {len(phases)}"
+            lines.append(f"Segmented phases in slot {key} ({slot_name(self.ctx, key)}): {len(phases)}"
                          + ("  (the folder is created when step 2 saves a result there)"
                             if key == "B" and not folder.is_dir() else ""))
         self.status.setText("\n".join(lines))
@@ -544,6 +854,48 @@ class TaskTab(QWidget):
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.worker = None
+
+
+# ============================================================
+# LOOK: light red window, orange group boxes on the Setup tab
+# ============================================================
+
+APP_STYLE = """
+QMainWindow, QWidget { background-color: #fdeeee; }
+QTabWidget::pane { border: 1px solid #e3a9a9; top: -1px; }
+QTabBar::tab { background: #f8d3d3; border: 1px solid #e3a9a9; border-bottom: none;
+               padding: 8px 34px; min-width: 112px; margin-right: 2px;
+               border-top-left-radius: 5px; border-top-right-radius: 5px; }
+QTabBar::tab:selected { background: #fdeeee; font-weight: bold; padding-left: 34px; padding-right: 34px; }
+QTabBar::tab:hover:!selected { background: #f4bdbd; }
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+    background-color: #ffffff; border: 1px solid #dba3a3; border-radius: 3px; padding: 2px 4px; }
+QComboBox QAbstractItemView { background-color: #ffffff; selection-background-color: #f4bdbd;
+                              selection-color: #000000; }
+QPushButton { background-color: #f7c6c6; border: 1px solid #d99a9a; border-radius: 4px;
+              padding: 4px 12px; }
+QPushButton:hover { background-color: #f2b0b0; }
+QPushButton:pressed { background-color: #ea9c9c; }
+QPushButton:disabled { background-color: #f3dede; color: #9a8a8a; border-color: #e6c8c8; }
+QGroupBox { border: 1px solid #e3a9a9; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+QGroupBox#orangeBox { background-color: #ffe6cc; border: 2px solid #f08c1e; border-radius: 8px;
+                      margin-top: 16px; padding-top: 10px; }
+QGroupBox#orangeBox::title { color: #a85200; font: bold 15px; font-weight: bold; }
+QGroupBox#orangeBox QLabel, QGroupBox#orangeBox QWidget { background-color: transparent; }
+QGroupBox#orangeBox QLineEdit { background-color: #ffffff; }
+QGroupBox#orangeBox QLineEdit:disabled { background-color: #e6e0da; color: #7d746c;
+                                         border-color: #cbbfb3; }
+QGroupBox#orangeBox QPushButton { background-color: #ffd29a; border-color: #e0922e; }
+QGroupBox#orangeBox QPushButton:hover { background-color: #ffc27a; }
+QProgressBar { background-color: #ffffff; border: 1px solid #dba3a3; border-radius: 3px;
+               text-align: center; }
+QProgressBar::chunk { background-color: #f08c8c; }
+QScrollArea { border: none; }
+QSlider::groove:horizontal { height: 4px; background: #e3b5b5; border-radius: 2px; }
+QSlider::handle:horizontal { background: #e07070; width: 14px; margin: -6px 0; border-radius: 7px; }
+QToolTip { background-color: #fff6e8; color: #000000; border: 1px solid #f08c1e; }
+"""
 
 
 # ============================================================
@@ -723,11 +1075,11 @@ class MainWindow(QMainWindow):
     # (tab title, module, class). Modules are imported here, not at the top of this file,
     # because every step module imports shared code back from FatCats_Main.
     STEP_TABS = (
-        ("1  Re-organise", "FatCats_Step1_Reorganise", "ReorganiseTab"),
-        ("2  Segment", "FatCats_Step2_Segment", "SegmentTab"),
-        ("3  Compare", "FatCats_Step3_Compare", "CompareTab"),
-        ("4  Displacement", "FatCats_Step4_Displacement", "DisplacementTab"),
-        ("5  3D Viewer", "FatCats_Step5_Viewer", "ViewerTab"),
+        ("Re-Organise", "FatCats_Step1_Reorganise", "ReorganiseTab"),
+        ("Segment", "FatCats_Step2_Segment", "SegmentTab"),
+        ("Compare in 2D", "FatCats_Step3_Compare", "CompareTab"),
+        ("Displacement", "FatCats_Step4_Displacement", "DisplacementTab"),
+        ("Compare in 3D", "FatCats_Step5_Viewer", "ViewerTab"),
     )
 
     def __init__(self, use_viewer=True):
@@ -796,6 +1148,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setStyleSheet(APP_STYLE)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(make_app_icon())  # also used by dialogs
     print("Building window...", flush=True)

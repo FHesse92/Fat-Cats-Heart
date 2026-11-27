@@ -13,15 +13,20 @@ Models (choose on the tab; each framework is imported only when you press Run):
     for short-axis segmentation. Needs PyTorch and the 'cinema' package; the weights are downloaded
     from Hugging Face on first use. Its LV myocardium and LV cavity labels are converted to the
     same outer/inner masks as the FCN; the RV label is ignored.
+  - PULSE (github.com/BRAIN-Lab-AI/PULSE, MIT licence): a 2.5D DINOv2 + DPT network trained on
+    ACDC, run as a 5-fold ensemble with flip averaging. Needs PyTorch, 'transformers' and the
+    downloaded fold weights (folder set on the Setup tab). Same label handling as CineMA.
 
 Backend: segment_short_axis(ctl, ...)
 GUI:     SegmentTab (loaded by FatCats_Main)
 """
 
 import csv
+import math
 import numpy as np
 import os
 import pydicom
+import re
 import sys
 
 from collections import defaultdict
@@ -44,13 +49,15 @@ from FatCats_Main import (
     DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
     RESULT_KEYS,
-    RESULT_LABELS,
     TaskTab,
     get_float,
     get_int,
     get_slice_coordinate,
     get_vector,
     list_phases,
+    slot_name,
+    slot_raw,
+    slot_reorg,
 )
 
 
@@ -573,6 +580,286 @@ def make_physical_grid(records, volume_shape):
 
 
 # ============================================================
+# PULSE PREDICTION (2.5D DINOv2 model; PyTorch + 'transformers', imported on first use)
+# ============================================================
+# Follows pulse/infer.py and pulse_seg.py of github.com/BRAIN-Lab-AI/PULSE (MIT licence); the
+# network below is a copy of their PULSESeg so that no clone of the repository is needed:
+#   - one 2D slice at a time, with the slices above and below as extra channels (2.5D); the first
+#     and last slice reuse themselves as the missing neighbour
+#   - every slice is z-scored on its own, resized to 256 x 256 (bilinear)
+#   - softmax averaged over the fold models and 4 flips (none, left-right, up-down, both)
+#   - output classes: 0 background, 1 right ventricle, 2 myocardium, 3 left ventricle cavity
+# Not included: the repository's 'postprocess' step (its file is not part of what was provided);
+# the LV cleanup of this app (largest connected LV region, non-LV masks shown in step 3) is used.
+
+PULSE_IMG_SIZE = 256
+PULSE_NUM_CLASSES = 4
+PULSE_SLICE_BATCH = 8          # slices per forward pass
+PULSE_BACKBONE = "facebook/dinov2-base"
+
+
+def pulse_zscore(array):
+    array = np.asarray(array, dtype=np.float32)
+    return (array - array.mean()) / (array.std() + 1e-8)
+
+
+def pulse_volume_labels(volume, run_probs, img_size=PULSE_IMG_SIZE, batch=PULSE_SLICE_BATCH):
+    """Label map (H, W, S) for one phase volume (H, W, S), like predict() in PULSE's infer.py.
+
+    run_probs(array (n, 3, img, img) float32) -> softmax probabilities (n, 4, img, img)."""
+    try:
+        import cv2
+    except ImportError as exc:
+        raise ImportError("OpenCV is required for PULSE (pip install opencv-python).") from exc
+
+    volume = np.asarray(volume, dtype=np.float32)
+    height, width, slices = volume.shape
+    resized = [cv2.resize(np.ascontiguousarray(pulse_zscore(volume[..., k])), (img_size, img_size),
+                          interpolation=cv2.INTER_LINEAR) for k in range(slices)]
+    out = np.zeros((height, width, slices), dtype=np.uint8)
+    for start in range(0, slices, batch):
+        indices = list(range(start, min(start + batch, slices)))
+        x = np.stack([np.stack([resized[max(k - 1, 0)], resized[k], resized[min(k + 1, slices - 1)]],
+                               axis=0) for k in indices]).astype(np.float32)
+        probs = np.asarray(run_probs(x))
+        if probs.shape != (len(indices), PULSE_NUM_CLASSES, img_size, img_size):
+            raise ValueError(f"PULSE returned probabilities of shape {probs.shape}")
+        prediction = probs.argmax(axis=1).astype(np.uint8)
+        for i, k in enumerate(indices):
+            out[..., k] = cv2.resize(prediction[i], (width, height), interpolation=cv2.INTER_NEAREST)
+    return out
+
+
+class PulsePredictor:
+    """The only place that runs PULSE models: softmax probabilities averaged over folds and flips."""
+
+    FLIPS = ((False, False), (True, False), (False, True), (True, True))
+
+    def __init__(self, torch_module, models, device, flip_average=True):
+        self.torch = torch_module
+        self.models = models
+        self.device = device
+        self.flip_average = flip_average
+
+    def __call__(self, batch):
+        torch = self.torch
+        x = torch.from_numpy(np.ascontiguousarray(batch, dtype=np.float32)).to(self.device)
+        flips = self.FLIPS if self.flip_average else self.FLIPS[:1]
+        total, count = None, 0
+        with torch.no_grad():
+            for model in self.models:
+                for flip_h, flip_v in flips:
+                    xi = x
+                    if flip_h:
+                        xi = xi.flip(-1)
+                    if flip_v:
+                        xi = xi.flip(-2)
+                    out = model(xi)
+                    main = out[0] if isinstance(out, tuple) else out
+                    probs = torch.softmax(main, 1)
+                    if flip_h:
+                        probs = probs.flip(-1)
+                    if flip_v:
+                        probs = probs.flip(-2)
+                    total = probs if total is None else total + probs
+                    count += 1
+        return (total / count).float().cpu().numpy()
+
+
+def find_pulse_checkpoints(path, fold=None):
+    """Checkpoint files in a PULSE weights folder (or the single file given); fold=None = all."""
+    path = Path(path)
+    if path.is_file():
+        return [path]
+    if not path.is_dir():
+        raise FileNotFoundError(f"PULSE weights not found: {path}")
+    found = (sorted(path.glob("fold_*/best_model.pth")) or sorted(path.glob("fold_*.pth"))
+             or sorted(path.glob("*/best_model.pth")) or sorted(path.glob("*.pth")))
+    if not found:
+        raise FileNotFoundError(
+            f"No PULSE checkpoints in {path}. Expected fold_0/best_model.pth ... fold_4/best_model.pth "
+            "(or fold_0.pth ... fold_4.pth) - see checkpoints/README.md of the PULSE repository.")
+    if fold is None:
+        return found
+    chosen = [p for p in found
+              if re.search(r"fold_?(\d+)", p.relative_to(path).as_posix()) and
+              int(re.search(r"fold_?(\d+)", p.relative_to(path).as_posix()).group(1)) == int(fold)]
+    if not chosen:
+        raise FileNotFoundError(f"No checkpoint for fold {fold} in {path}.")
+    return chosen
+
+
+@lru_cache(maxsize=1)
+def get_pulse_model_class():
+    """PULSESeg network (copied from pulse_seg.py of the PULSE repository, MIT licence)."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from transformers import Dinov2Config, Dinov2Model
+
+    def make_config(from_hub=False):
+        if from_hub:  # only the small config file is downloaded, not the DINOv2 weights
+            return Dinov2Config.from_pretrained(PULSE_BACKBONE)
+        return Dinov2Config(hidden_size=768, num_hidden_layers=12, num_attention_heads=12,
+                            mlp_ratio=4, hidden_act="gelu", layer_norm_eps=1e-6, image_size=518,
+                            patch_size=14, num_channels=3, qkv_bias=True, layerscale_value=1.0,
+                            drop_path_rate=0.0, use_swiglu_ffn=False)
+
+    class ResBlock(nn.Module):
+        def __init__(self, ch):
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch), nn.GELU(),
+                nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch))
+
+        def forward(self, x):
+            return F.gelu(x + self.net(x))
+
+    class DPTDecoderDS(nn.Module):
+        def __init__(self, embed_dim=768, ch=256, num_classes=4, out_size=256):
+            super().__init__()
+            self.out_size = out_size
+            self.projs = nn.ModuleList([nn.Sequential(nn.Linear(embed_dim, ch), nn.GELU())
+                                        for _ in range(4)])
+            self.res = nn.ModuleList([ResBlock(ch) for _ in range(4)])
+            self.ups = nn.ModuleList([nn.ConvTranspose2d(ch, ch, 2, stride=2, bias=False)
+                                      for _ in range(4)])
+            self.head = nn.Sequential(nn.Conv2d(ch, 64, 3, padding=1, bias=False),
+                                      nn.BatchNorm2d(64), nn.GELU(), nn.Conv2d(64, num_classes, 1))
+            self.aux1 = nn.Conv2d(ch, num_classes, 1)
+            self.aux2 = nn.Conv2d(ch, num_classes, 1)
+
+        def _reassemble(self, hidden, proj):
+            t = hidden[:, 1:]
+            b, n, _ = t.shape
+            hw = int(math.sqrt(n))
+            return proj(t).transpose(1, 2).reshape(b, -1, hw, hw)
+
+        def forward(self, hs):
+            f = [self._reassemble(h, self.projs[i]) for i, h in enumerate(hs)]
+            x = self.res[3](f[3])
+            x = self.ups[3](x)
+            x = x + F.interpolate(f[2], size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.res[2](x)
+            x = self.ups[2](x)
+            a1 = self.aux1(x)
+            x = x + F.interpolate(f[1], size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.res[1](x)
+            x = self.ups[1](x)
+            a2 = self.aux2(x)
+            x = x + F.interpolate(f[0], size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.res[0](x)
+            x = self.ups[0](x)
+            x = self.head(x)
+            main = F.interpolate(x, (self.out_size,) * 2, mode="bilinear", align_corners=False)
+            return main, a1, a2
+
+    class PULSESeg(nn.Module):
+        EXTRACT = [3, 6, 9, 12]
+
+        def __init__(self, img_size=PULSE_IMG_SIZE, config=None):
+            super().__init__()
+            self.stem = nn.Conv2d(3, 3, 1, bias=False)
+            self.vit = Dinov2Model(config if config is not None else make_config())
+            self.decoder = DPTDecoderDS(self.vit.config.hidden_size, 256, PULSE_NUM_CLASSES, img_size)
+
+        def forward(self, x):
+            x = self.stem(x)
+            out = self.vit(pixel_values=x, output_hidden_states=True)
+            hs = [out.hidden_states[i] for i in self.EXTRACT]
+            return self.decoder(hs)
+
+    return PULSESeg, make_config
+
+
+def load_pulse_predictor(ctl, weights, fold=None, flip_average=True):
+    """Load the PULSE checkpoint(s) (all folds = ensemble, or one fold) onto the GPU/CPU."""
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError("PyTorch is required for PULSE (pip install torch).") from exc
+    try:
+        PULSESeg, make_config = get_pulse_model_class()
+    except ImportError as exc:
+        raise ImportError(
+            f"The 'transformers' package could not be imported ({exc}). Install it with:\n"
+            "  python -m pip install transformers\n"
+            "PULSE uses it for its DINOv2 backbone.") from exc
+
+    paths = find_pulse_checkpoints(weights, fold)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ctl.log(f"Loading {len(paths)} PULSE checkpoint(s) onto {device}...")
+    models = []
+    for path in paths:
+        ctl.check()
+        try:
+            checkpoint = torch.load(str(path), map_location="cpu", weights_only=True)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Could not read the PULSE checkpoint {path}: {exc}") from exc
+        state = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint \
+            else checkpoint
+        # the training script kept a second reference to the backbone blocks (self.backbone_blocks),
+        # so checkpoints hold every block twice; the copies under 'vit.' are the ones used here
+        state = {k: v for k, v in state.items() if not k.startswith("backbone_blocks.")}
+        model = PULSESeg(PULSE_IMG_SIZE, make_config(False))
+        try:
+            model.load_state_dict(state)
+        except RuntimeError as first_error:
+            # the built-in DINOv2 settings did not match: retry with the published backbone config
+            try:
+                model = PULSESeg(PULSE_IMG_SIZE, make_config(True))
+                model.load_state_dict(state)
+            except Exception as second_error:  # noqa: BLE001
+                raise RuntimeError(
+                    f"The weights {path.name} do not fit the PULSE network.\n"
+                    f"With built-in settings: {str(first_error)[:400]}\n"
+                    f"With the Hugging Face config: {str(second_error)[:400]}") from second_error
+        model.to(device)
+        model.eval()
+        models.append(model)
+        ctl.log(f"  loaded {path}")
+    predictor = PulsePredictor(torch, models, device, flip_average)
+    predictor.n_models = len(models)
+    return predictor
+
+
+def _store_phase_prediction(ordered, images, prediction, orientation, keep_largest):
+    """Write a network label volume (x, y, z) back into the per-slice records as LV masks."""
+    slice_labels = [apply_orientation(prediction[..., k].T, orientation, inverse=True)
+                    for k in range(len(ordered))]
+    for record, image, mask in zip(ordered, images, slice_labels):
+        if mask.shape != image.shape:
+            raise ValueError(f"Prediction {mask.shape} does not match image {image.shape}: "
+                             f"{record['path']}")
+    stack = np.stack(slice_labels, axis=-1)  # (rows, cols, z), still in network label numbers
+    outer, inner, labels = cinema_lv_masks(stack, keep_largest)  # PULSE and CineMA number the LV alike
+    for k, record in enumerate(ordered):
+        record["outer_mask"] = outer[..., k]
+        record["inner_mask"] = inner[..., k]
+        record["labels"] = labels[..., k]
+
+
+def predict_pulse_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest):
+    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] for every phase with PULSE."""
+    total = len(phase_groups)
+    ctl.log(f"Segmenting {total} phases with PULSE (orientation: {ORIENTATIONS[orientation]}"
+            f"{', slices reversed' if reverse_slices else ''}; "
+            f"{predictor.n_models} model(s), {'4 flips' if predictor.flip_average else 'no flips'})...")
+    for number, (phase_index, records) in enumerate(sorted(phase_groups.items())):
+        ctl.check()
+        ordered = slice_order(records)
+        if reverse_slices:
+            ordered = ordered[::-1]
+        images = [read_dicom_image(r["path"])[..., 0] for r in ordered]
+        shapes = {a.shape for a in images}
+        if len(shapes) != 1:
+            raise ValueError(f"Phase {phase_index}: inconsistent image dimensions: {shapes}")
+        volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
+        prediction = pulse_volume_labels(volume, predictor)
+        _store_phase_prediction(ordered, images, prediction, orientation, keep_largest)
+        ctl.progress(number + 1, total)
+
+
+# ============================================================
 # SEGMENT AND SAVE ONE 3D GRID PER PHASE
 # ============================================================
 
@@ -634,10 +921,12 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
 
 MODEL_FCN = "fcn"
 MODEL_CINEMA = "cinema"
-MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA)
+MODEL_PULSE = "pulse"
+MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA, MODEL_PULSE)
 MODEL_LABELS = {
     MODEL_FCN: "FCN (built-in, LVSC weights)",
     MODEL_CINEMA: "CineMA (foundation model, 3D)",
+    MODEL_PULSE: "PULSE (DINOv2, 2.5D, 5-fold ensemble)",
 }
 
 
@@ -915,18 +1204,7 @@ def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slic
             warned = True
         volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
         prediction = cinema_volume_labels(volume, predictor)
-        slice_labels = [apply_orientation(prediction[..., k].T, orientation, inverse=True)
-                        for k in range(len(ordered))]
-        for record, image, mask in zip(ordered, images, slice_labels):
-            if mask.shape != image.shape:
-                raise ValueError(f"Prediction {mask.shape} does not match image {image.shape}: "
-                                 f"{record['path']}")
-        stack = np.stack(slice_labels, axis=-1)  # (rows, cols, z), still in network label numbers
-        outer, inner, labels = cinema_lv_masks(stack, keep_largest)
-        for k, record in enumerate(ordered):
-            record["outer_mask"] = outer[..., k]
-            record["inner_mask"] = inner[..., k]
-            record["labels"] = labels[..., k]
+        _store_phase_prediction(ordered, images, prediction, orientation, keep_largest)
         ctl.progress(number + 1, total)
 
 
@@ -937,7 +1215,8 @@ def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slic
 def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_weights,
                        gpu, crop_size, batch_size, require_sax, export_csv,
                        cinema_dataset="mnms", cinema_seed=0, orientation=0,
-                       reverse_slices=False, keep_largest=True):
+                       reverse_slices=False, keep_largest=True,
+                       pulse_weights="", pulse_fold=None, pulse_flips=True):
     """Segment every SAX image with the chosen model, then write one 3D labelled grid per phase."""
     source_dir, grid_dir = Path(source_dir), Path(grid_dir)
     if not source_dir.is_dir():
@@ -959,6 +1238,15 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                 "Install it (pip install tensorflow) to run the FCN."
             ) from exc
         model_name = MODEL_LABELS[model]
+    elif model == MODEL_PULSE:
+        if not str(pulse_weights).strip():
+            raise ValueError("PULSE weights folder is not set (Setup tab).")
+        select_gpu(ctl, gpu, "torch")
+        predictor = load_pulse_predictor(ctl, pulse_weights, pulse_fold, bool(pulse_flips))
+        model_name = ("PULSE (5-fold ensemble)" if pulse_fold is None and predictor.n_models > 1
+                      else f"PULSE (fold {pulse_fold})" if pulse_fold is not None else "PULSE")
+        if not pulse_flips:
+            model_name += ", no flip averaging"
     else:
         if cinema_dataset not in dict(CINEMA_DATASETS) or int(cinema_seed) not in CINEMA_SEEDS:
             raise ValueError(f"Unknown CineMA model: {cinema_dataset!r}, seed {cinema_seed!r}")
@@ -982,6 +1270,9 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
     if model == MODEL_FCN:
         predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
                           crop_size, batch_size)
+    elif model == MODEL_PULSE:
+        predict_pulse_masks(ctl, phase_groups, predictor, int(orientation),
+                            bool(reverse_slices), bool(keep_largest))
     else:
         predict_cinema_masks(ctl, phase_groups, predictor, int(orientation),
                              bool(reverse_slices), bool(keep_largest))
@@ -1027,6 +1318,13 @@ class SegmentTab(TaskTab):
                    "outlines sit on the heart; if they look rotated or mirrored, change the "
                    "image orientation or reverse the slice order below and run again.")
 
+    PULSE_NOTE = ("PULSE: 2.5D DINOv2 (ViT-B/14) + DPT network, trained on ACDC only, 256 x 256 px "
+                  "per slice with its neighbouring slices as extra channels. Runs all five fold "
+                  "models with 4-way flip averaging (slow on CPU). Needs PyTorch, 'transformers' "
+                  "(pip install transformers) and the fold weights folder from the Setup tab. "
+                  "Check the outlines on the Compare tab; if they look rotated or mirrored, "
+                  "change the image orientation or reverse the slice order and run again.")
+
     def __init__(self, ctx):
         super().__init__(
             ctx, "2  Segment",
@@ -1045,7 +1343,7 @@ class SegmentTab(TaskTab):
         self.form.addRow(self.model_note)
         self.result_combo = QComboBox()
         for key in RESULT_KEYS:
-            self.result_combo.addItem(RESULT_LABELS[key], key)
+            self.result_combo.addItem(f"Slot {key}", key)
         self.result_combo.setToolTip("Folder this run writes to. An existing result there is overwritten.")
         self.form.addRow("Save result to", self.result_combo)
 
@@ -1084,35 +1382,54 @@ class SegmentTab(TaskTab):
         self.orient_combo.setToolTip(
             "The network may expect a different image orientation than the DICOM array. "
             "The image is transformed for the network and the result transformed back.")
-        self.form.addRow("CineMA image orientation", self.orient_combo)
-        self.reverse_check = QCheckBox("CineMA: feed the slices in reverse order (apex first)")
+        self.form.addRow("CineMA/PULSE image orientation", self.orient_combo)
+        self.pulse_fold_combo = QComboBox()  # PULSE only
+        self.pulse_fold_combo.addItem("All folds (5-model ensemble)", None)
+        for fold in range(5):
+            self.pulse_fold_combo.addItem(f"Fold {fold} only (faster)", fold)
+        self.form.addRow("PULSE models", self.pulse_fold_combo)
+        self.pulse_flip_check = QCheckBox("PULSE: average 4 flips (slower, usually smoother)")
+        self.pulse_flip_check.setChecked(True)
+        self.form.addRow(self.pulse_flip_check)
+        self.reverse_check = QCheckBox("CineMA/PULSE: feed the slices in reverse order (apex first)")
         self.form.addRow(self.reverse_check)
-        self.keep_check = QCheckBox("CineMA: keep only the largest connected LV region")
+        self.keep_check = QCheckBox("CineMA/PULSE: keep only the largest connected LV region")
         self.keep_check.setChecked(True)
         self.form.addRow(self.keep_check)
         self._model_changed()
 
     def _model_changed(self, *_):
-        is_fcn = MODEL_KEYS[self.model_combo.currentIndex()] == MODEL_FCN
+        model = MODEL_KEYS[self.model_combo.currentIndex()]
         for widget in (self.crop_spin, self.batch_spin):
-            widget.setEnabled(is_fcn)
-        for widget in (self.dataset_combo, self.seed_combo, self.orient_combo,
-                       self.reverse_check, self.keep_check):
-            widget.setEnabled(not is_fcn)
-        self.model_note.setText(self.FCN_NOTE if is_fcn else self.CINEMA_NOTE)
+            widget.setEnabled(model == MODEL_FCN)
+        for widget in (self.dataset_combo, self.seed_combo):
+            widget.setEnabled(model == MODEL_CINEMA)
+        for widget in (self.pulse_fold_combo, self.pulse_flip_check):
+            widget.setEnabled(model == MODEL_PULSE)
+        for widget in (self.orient_combo, self.reverse_check, self.keep_check):
+            widget.setEnabled(model != MODEL_FCN)
+        self.model_note.setText({MODEL_FCN: self.FCN_NOTE, MODEL_CINEMA: self.CINEMA_NOTE,
+                                 MODEL_PULSE: self.PULSE_NOTE}[model])
 
     def make_job(self):
         ctx = self.ctx
         model = MODEL_KEYS[self.model_combo.currentIndex()]
-        source = Path(ctx.raw_dir) if self.source_combo.currentIndex() == 0 \
-            else Path(ctx.reorg_dir) / "SAX"
+        slot = self.result_combo.currentData()  # the slot's own images are segmented
+        source = Path(slot_raw(ctx, slot)) if self.source_combo.currentIndex() == 0 \
+            else Path(slot_reorg(ctx, slot)) / "SAX"
         if not source.is_dir():
-            raise ValueError(f"Image folder not found:\n{source}")
+            raise ValueError(f"Image folder of slot {slot} ({slot_name(ctx, slot)}) not found:\n"
+                             f"{source}\n\nSet it on the Setup tab.")
         if model == MODEL_FCN:
             for label, path in (("Outer weights", ctx.outer_weights),
                                 ("Inner weights", ctx.inner_weights)):
                 if not Path(path).is_file():
                     raise ValueError(f"{label} file not found:\n{path}\n\nSet it on the Setup tab.")
+
+        if model == MODEL_PULSE and not Path(ctx.pulse_weights).exists():
+            raise ValueError(f"PULSE weights folder not found:\n{ctx.pulse_weights}\n\n"
+                             "Set it on the Setup tab (folder with fold_0/best_model.pth ... "
+                             "fold_4/best_model.pth).")
 
         target = ctx.result_dir(self.result_combo.currentData())
         if not str(target).strip():
@@ -1131,7 +1448,9 @@ class SegmentTab(TaskTab):
                 self.require_sax.isChecked(), self.csv_check.isChecked(),
                 self.dataset_combo.currentData(), self.seed_combo.currentData(),
                 self.orient_combo.currentIndex(), self.reverse_check.isChecked(),
-                self.keep_check.isChecked())
+                self.keep_check.isChecked(),
+                ctx.pulse_weights, self.pulse_fold_combo.currentData(),
+                self.pulse_flip_check.isChecked())
         return lambda ctl: segment_short_axis(ctl, *args)
 
     def after_success(self, result):

@@ -25,10 +25,11 @@ from scipy.ndimage import (
 
 from scipy.spatial import cKDTree
 
-from PyQt5.QtCore import QTimer, QUrl, Qt
-from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import QPointF, QRectF, QTimer, QUrl, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -48,12 +49,18 @@ from PyQt5.QtWidgets import (
 from FatCats_Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
+    PHASE_MATCH_MODES,
+    PhaseMatcher,
     RESULT_KEYS,
     calculate_voxel_spacing,
+    cavity_volumes,
+    cycle_positions,
     detect_ed_phase,
     list_phases,
     load_phase,
+    same_patient,
     shared_phases,
+    slot_name,
     stored_reference_phase,
 )
 
@@ -97,6 +104,9 @@ RESULT_MODES = (
 
 
 RESULT_COLOURS = {"A": "cornflowerblue", "B": "orange"}  # when both results are drawn
+
+
+SIDE_BY_SIDE_GAP_MM = 10.0  # empty space between the two hearts in the side-by-side view
 
 
 DEFAULT_PHASE = 25
@@ -418,6 +428,26 @@ def map_vertices_to_patient_coordinates(
     return vertices_xyz
 
 
+def pad_for_closed_ends(mask, x, y, z):
+    """Add one empty voxel layer on every side so marching cubes can cap the open ends.
+
+    The coordinate grids are extended linearly (the new layer continues the slice spacing), so the
+    cap lies half a voxel beyond the outermost slice centre."""
+    def extend(grid):
+        grid = np.asarray(grid)
+        for axis in range(grid.ndim):
+            widths = [(0, 0)] * grid.ndim
+            widths[axis] = (1, 1)
+            if grid.shape[axis] >= 2:
+                grid = np.pad(grid, widths, mode="reflect", reflect_type="odd")  # linear extrapolation
+            else:
+                grid = np.pad(grid, widths, mode="edge")
+        return grid
+
+    return np.pad(np.asarray(mask, dtype=bool), 1, mode="constant", constant_values=False), \
+        extend(x), extend(y), extend(z)
+
+
 def reconstruct_sdf_mesh(
     mask,
     x,
@@ -425,12 +455,18 @@ def reconstruct_sdf_mesh(
     z,
     smoothing_mm,
     mesh_iterations,
-    relaxation
+    relaxation,
+    close_ends=False
 ):
 
     spacing = calculate_voxel_spacing(
         x, y, z
     )
+
+    # Without this, a mask that reaches the first/last slice (or the image edge) leaves the
+    # surface open there, because marching cubes needs background on both sides of the surface.
+    if close_ends:
+        mask, x, y, z = pad_for_closed_ends(mask, x, y, z)
 
     # Generate signed distance field
     sdf = calculate_sdf(
@@ -493,6 +529,186 @@ def reconstruct_sdf_mesh(
 
 
 # ============================================================
+# EJECTION FRACTION VERSUS FRAME (2D plot under the 3D view)
+# ============================================================
+
+
+def ejection_fraction_curve(volumes, ed_index):
+    """Ejection fraction reached at every frame: (EDV - V(frame)) / EDV * 100 %.
+
+    It is 0 % at end diastole and rises to the overall ejection fraction at end systole; later
+    frames fall back towards 0 % as the ventricle refills."""
+    volumes = np.asarray(volumes, dtype=np.float64)
+    edv = float(volumes[int(ed_index)])
+    if edv <= 0:
+        raise ValueError("The end-diastolic cavity volume is zero; check the segmentation.")
+    return (edv - volumes) / edv * 100.0
+
+
+def ejection_fraction_summary(volumes, ed_index):
+    """EDV, ESV (mm^3), the frame index of ES and the overall ejection fraction (%)."""
+    volumes = np.asarray(volumes, dtype=np.float64)
+    edv = float(volumes[int(ed_index)])
+    es_index = int(np.argmin(volumes))
+    esv = float(volumes[es_index])
+    fraction = (edv - esv) / edv * 100.0 if edv > 0 else float("nan")
+    return edv, esv, es_index, fraction
+
+
+def nearest_frame_index(frames, value):
+    """Index of the frame number in `frames` closest to `value`."""
+    frames = np.asarray(frames, dtype=np.float64)
+    return int(np.argmin(np.abs(frames - float(value))))
+
+
+class EfPlot(QWidget):
+    """Line plot of ejection fraction against frame, with a marker per result at the shown frame.
+    Click or drag in the plot to pick a frame. Drawn with QPainter, so no plotting package needed."""
+
+    frame_picked = pyqtSignal(float)
+    COLOURS = {"A": "#2f6fe0", "B": "#f08c1e"}
+
+    def __init__(self):
+        super().__init__()
+        self.curves = {}   # key -> (x values, ef %)
+        self.cursors = {}  # key -> x value of the frame shown now
+        self.names = {}
+        self.x_mode = "frame"  # 'frame' or 'cycle' (0 = ED, 1 = ES, 2 = ED again)
+        self.setMinimumHeight(170)
+        self.setMouseTracking(False)
+
+    def set_data(self, curves, cursors, names, x_mode="frame"):
+        self.curves, self.cursors, self.names, self.x_mode = curves, cursors, names, x_mode
+        self.update()
+
+    def x_ticks(self):
+        """[(x value, label)] for the horizontal axis."""
+        if self.x_mode == "cycle":
+            return [(0.0, "ED 0"), (0.5, "0.5"), (1.0, "ES 1"), (1.5, "1.5"), (2.0, "ED 2")]
+        frames = sorted({int(f) for frames_, _ in self.curves.values() for f in frames_})
+        step = max(1, len(frames) // 10)
+        return [(float(f), str(f)) for f in frames[::step]]
+
+    def x_title(self):
+        return ("Position in the cardiac cycle (0 = end diastole, 1 = end systole)"
+                if self.x_mode == "cycle" else "Frame (cardiac phase)")
+
+    # --- geometry shared by painting and mouse picking ---
+    def _plot_rect(self):
+        return QRectF(58, 14, max(self.width() - 58 - 16, 10), max(self.height() - 14 - 38, 10))
+
+    def _ranges(self):
+        if self.x_mode == "cycle":
+            values = [v for _, values_ in self.curves.values() for v in values_]
+            y0, y1 = (min(0.0, float(min(values))), max(float(max(values)), 1.0)) if values else (0.0, 100.0)
+            pad = 0.08 * (y1 - y0)
+            return (0.0, 2.0), (y0 - (pad if y0 < 0 else 0.0), y1 + pad)
+        frames = [f for frames_, _ in self.curves.values() for f in frames_]
+        values = [v for _, values_ in self.curves.values() for v in values_]
+        if not frames:
+            return (0.0, 1.0), (0.0, 100.0)
+        x0, x1 = float(min(frames)), float(max(frames))
+        if x1 <= x0:
+            x1 = x0 + 1.0
+        y0, y1 = min(0.0, float(min(values))), max(float(max(values)), 1.0)
+        pad = 0.08 * (y1 - y0)
+        return (x0, x1), (y0 - (pad if y0 < 0 else 0.0), y1 + pad)
+
+    def frame_at(self, x):
+        rect = self._plot_rect()
+        (x0, x1), _ = self._ranges()
+        fraction = min(max((x - rect.left()) / rect.width(), 0.0), 1.0)
+        return x0 + fraction * (x1 - x0)
+
+    def mousePressEvent(self, event):
+        if self.curves:
+            self.frame_picked.emit(self.frame_at(event.x()))
+
+    def mouseMoveEvent(self, event):
+        if self.curves and event.buttons() & Qt.LeftButton:
+            self.frame_picked.emit(self.frame_at(event.x()))
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.fillRect(self.rect(), QColor("#ffffff"))
+            rect = self._plot_rect()
+            (x0, x1), (y0, y1) = self._ranges()
+
+            def px(x):
+                return rect.left() + (x - x0) / (x1 - x0) * rect.width()
+
+            def py(y):
+                return rect.bottom() - (y - y0) / (y1 - y0) * rect.height()
+
+            small = QFont()
+            small.setPointSize(8)
+            painter.setFont(small)
+            grid, text = QColor("#e4d6d6"), QColor("#554444")
+            for i in range(6):  # horizontal grid and % labels
+                value = y0 + (y1 - y0) * i / 5.0
+                painter.setPen(QPen(grid, 1))
+                painter.drawLine(QPointF(rect.left(), py(value)), QPointF(rect.right(), py(value)))
+                painter.setPen(text)
+                painter.drawText(QRectF(0, py(value) - 8, rect.left() - 6, 16),
+                                 Qt.AlignRight | Qt.AlignVCenter, f"{value:.0f}")
+            for tick, tick_label in self.x_ticks():  # horizontal axis ticks
+                painter.setPen(QPen(grid, 1))
+                painter.drawLine(QPointF(px(tick), rect.top()), QPointF(px(tick), rect.bottom()))
+                painter.setPen(text)
+                painter.drawText(QRectF(px(tick) - 24, rect.bottom() + 3, 48, 14),
+                                 Qt.AlignHCenter | Qt.AlignTop, tick_label)
+            painter.setPen(QPen(QColor("#885555"), 1.5))
+            painter.drawRect(rect)
+            painter.setPen(text)
+            painter.drawText(QRectF(rect.left(), rect.bottom() + 18, rect.width(), 16),
+                             Qt.AlignHCenter | Qt.AlignVCenter, self.x_title())
+            painter.save()
+            painter.translate(12, rect.center().y())
+            painter.rotate(-90)
+            painter.drawText(QRectF(-rect.height() / 2, -8, rect.height(), 16),
+                             Qt.AlignHCenter | Qt.AlignVCenter, "Ejection fraction (%)")
+            painter.restore()
+
+            if not self.curves:
+                painter.drawText(rect, Qt.AlignCenter, "No segmented data")
+                return
+            for key, (frames, values) in self.curves.items():
+                colour = QColor(self.COLOURS.get(key, "#444444"))
+                points = [QPointF(px(f), py(v)) for f, v in zip(frames, values)]
+                painter.setPen(QPen(colour, 2))
+                for a, b in zip(points[:-1], points[1:]):
+                    painter.drawLine(a, b)
+                painter.setBrush(colour)
+                for point in points:
+                    painter.drawEllipse(point, 2.5, 2.5)
+                painter.setBrush(Qt.NoBrush)
+            for key, frame in self.cursors.items():  # the frame shown in the 3D view
+                colour = QColor(self.COLOURS.get(key, "#444444"))
+                frames, values = self.curves.get(key, ([], []))
+                pen = QPen(colour, 1.5, Qt.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(px(frame), rect.top()), QPointF(px(frame), rect.bottom()))
+                if len(frames):
+                    i = nearest_frame_index(frames, frame)
+                    painter.setPen(QPen(colour, 2))
+                    painter.setBrush(QColor("#ffffff"))
+                    painter.drawEllipse(QPointF(px(frames[i]), py(values[i])), 6, 6)
+                    painter.setBrush(Qt.NoBrush)
+            legend_y = rect.top() + 6  # legend, top right
+            for key in self.curves:
+                painter.setPen(QPen(QColor(self.COLOURS.get(key, "#444444")), 3))
+                painter.drawLine(QPointF(rect.right() - 150, legend_y + 6), QPointF(rect.right() - 130, legend_y + 6))
+                painter.setPen(text)
+                painter.drawText(QRectF(rect.right() - 126, legend_y - 2, 124, 16),
+                                 Qt.AlignLeft | Qt.AlignVCenter, str(self.names.get(key, key))[:22])
+                legend_y += 16
+        finally:
+            painter.end()
+
+
+# ============================================================
 # VIEWER TAB
 # ============================================================
 
@@ -546,6 +762,8 @@ class ViewerTab(QWidget):
         self._initialised = False
         self._plotter_failed = False
         self._last_error = ""
+        self.matcher = PhaseMatcher(ctx)
+        self.volume_cache = {}  # result -> cavity volume of every phase (for the ejection-fraction plot)
         self.phase_cache = OrderedDict()
         self.disp_cache = OrderedDict()
         self.strain_cache = OrderedDict()
@@ -568,6 +786,8 @@ class ViewerTab(QWidget):
             return
 
         self.init_ui(outer)
+        self.update_mode_labels()
+        ctx.grid_changed.connect(self.update_mode_labels)
         ctx.grid_changed.connect(self.refresh)
 
     # --------------------------------------------------------
@@ -589,6 +809,7 @@ class ViewerTab(QWidget):
         layout.addWidget(QLabel("Segmentation result:"))
         self.result_combo = QComboBox()
         self.result_combo.addItems([label for label, _ in RESULT_MODES])
+        self.result_mode_labels = [label for label, _ in RESULT_MODES]
         self.result_combo.setToolTip(
             "Result A and B are set on the Setup tab and filled by step 2. The two-result modes "
             "show both in one scene so the models can be compared directly.")
@@ -623,6 +844,16 @@ class ViewerTab(QWidget):
         self.phase_slider.valueChanged.connect(self.phase_slider_changed)
         layout.addWidget(self.phase_slider)
 
+        layout.addWidget(QLabel("Match phases of two patients by:"))
+        self.match_combo = QComboBox()
+        for key, label in PHASE_MATCH_MODES:
+            self.match_combo.addItem(label, key)
+        self.match_combo.setToolTip(
+            "Only used when the two slots hold different patients: the slider follows slot A and "
+            "slot B shows the matching phase. ED/ES landmarks line up end diastole and end systole.")
+        self.match_combo.currentIndexChanged.connect(lambda *_: self.render())
+        layout.addWidget(self.match_combo)
+
         layout.addWidget(QLabel("SDF Gaussian smoothing (mm):"))
         self.sdf_spin = QDoubleSpinBox()
         self.sdf_spin.setRange(0.0, 3.0)
@@ -644,6 +875,20 @@ class ViewerTab(QWidget):
         self.relax_spin.setSingleStep(0.005)
         self.relax_spin.setValue(DEFAULT_RELAXATION)
         layout.addWidget(self.relax_spin)
+
+        self.close_ends_check = QCheckBox("Close open ends (flat caps)")
+        self.close_ends_check.setChecked(True)
+        self.close_ends_check.setToolTip(
+            "A mask that reaches the first or last slice leaves the mesh open there. Ticked: add a "
+            "flat cap half a slice beyond that slice. The cap is artificial, so colours and strain "
+            "next to it are less reliable. Unticked: show the surface exactly as segmented.")
+        self.close_ends_check.stateChanged.connect(lambda *_: self.render())
+        layout.addWidget(self.close_ends_check)
+
+        self.ef_check = QCheckBox("Show ejection-fraction plot")
+        self.ef_check.setChecked(True)
+        self.ef_check.stateChanged.connect(lambda *_: self.ef_panel.setVisible(self.ef_check.isChecked()))
+        layout.addWidget(self.ef_check)
 
         def button(text, slot):
             b = QPushButton(text)
@@ -685,7 +930,48 @@ class ViewerTab(QWidget):
         self.plot_placeholder.setAlignment(Qt.AlignCenter)
         self.plot_placeholder.setWordWrap(True)
         self.plot_area.addWidget(self.plot_placeholder)
+        self.ef_panel = QWidget()
+        ef_layout = QVBoxLayout(self.ef_panel)
+        ef_layout.setContentsMargins(0, 0, 0, 0)
+        head_row = QHBoxLayout()
+        head = QLabel("Ejection fraction  (click or drag in the plot, or use the slider)")
+        head.setStyleSheet("font-weight: bold;")
+        head_row.addWidget(head, 1)
+        head_row.addWidget(QLabel("x-axis:"))
+        self.ef_axis_combo = QComboBox()
+        self.ef_axis_combo.addItem("Frame number", "frame")
+        self.ef_axis_combo.addItem("Cardiac cycle position (ED = 0, ES = 1)", "cycle")
+        self.ef_axis_combo.setToolTip(
+            "Cardiac cycle position lines up end diastole and end systole of both results, so two "
+            "patients with different heart rates or frame counts can be compared curve to curve.")
+        self.ef_axis_combo.currentIndexChanged.connect(lambda *_: self.update_ef_plot(
+            self.active_results(), {r: self._phase_of(r, self.current_phase) for r in self.active_results()})
+            if self.phases else None)
+        head_row.addWidget(self.ef_axis_combo)
+        ef_layout.addLayout(head_row)
+        self.ef_plot = EfPlot()
+        self.ef_plot.frame_picked.connect(self.ef_frame_picked)
+        ef_layout.addWidget(self.ef_plot)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Frame"))
+        self.ef_slider = QSlider(Qt.Horizontal)
+        self.ef_slider.setTickPosition(QSlider.TicksBelow)
+        self.ef_slider.valueChanged.connect(self.ef_slider_changed)
+        row.addWidget(self.ef_slider, 1)
+        ef_layout.addLayout(row)
+        self.ef_label = QLabel("")
+        self.ef_label.setWordWrap(True)
+        ef_layout.addWidget(self.ef_label)
+        self.ef_panel.setMaximumHeight(330)
+        self.plot_area.addWidget(self.ef_panel)
         outer.addLayout(self.plot_area, 4)
+
+    def update_mode_labels(self):
+        """Show the slot names (Setup tab) in the display-mode list."""
+        a, b = slot_name(self.ctx, "A"), slot_name(self.ctx, "B")
+        labels = (a, b, f"{a} and {b} side by side", f"{a} and {b} overlaid")
+        for index, text in enumerate(labels):
+            self.result_combo.setItemText(index, text)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -701,11 +987,11 @@ class ViewerTab(QWidget):
             plotter = QtInteractor(self)
             plotter.set_background("white")
             plotter.add_axes()
-            plotter.show_grid(xtitle="Patient X (mm)", ytitle="Patient Y (mm)",
-                              ztitle="Patient Z (mm)")
+            plotter.show_grid(xlabel="Patient X (mm)", ylabel="Patient Y (mm)",
+                              zlabel="Patient Z (mm)")
             self.plot_area.removeWidget(self.plot_placeholder)
             self.plot_placeholder.deleteLater()
-            self.plot_area.addWidget(plotter.interactor)
+            self.plot_area.insertWidget(0, plotter.interactor, 1)  # above the ejection-fraction plot
             self.plotter = plotter
         except Exception as exc:  # noqa: BLE001
             self._plotter_failed = True
@@ -742,7 +1028,7 @@ class ViewerTab(QWidget):
         if result not in self.references:
             phases = self.phases_by_result.get(result) or []
             if not phases:
-                raise ValueError(f"Result {result} has no segmented phases.")
+                raise ValueError(f"Slot {result} ({slot_name(self.ctx, result)}) has no segmented phases.")
             folder = self._folder(result)
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
@@ -752,11 +1038,21 @@ class ViewerTab(QWidget):
             except Exception as error:  # noqa: BLE001
                 reference = phases[0]
                 QMessageBox.warning(self, APP_NAME,
-                                    f"Could not detect the ED phase of result {result}: {error}")
+                                    f"Could not detect the ED phase of slot {result}: {error}")
             finally:
                 QApplication.restoreOverrideCursor()
             self.references[result] = reference
         return self.references[result]
+
+    def _different(self):
+        return not same_patient(self.ctx)
+
+    def _phase_of(self, result, phase):
+        """Phase of `result` shown while the slider is on `phase` (slot A's phase for two patients)."""
+        if result == "A" or not self._different() or len(self.active_results()) < 2:
+            return phase
+        return self.matcher.partner(self.match_combo.currentData(), phase,
+                                    self.phases_by_result["A"], self.phases_by_result["B"])
 
     def _phase(self, result, phase):
         return cached(self.phase_cache, (result, phase),
@@ -806,6 +1102,50 @@ class ViewerTab(QWidget):
             raise ValueError(f"Expected displacement array (z,y,x,3), got {field.shape}")
         return {"field": field, "spacing": spacing, "direction": direction, "origin": origin}
 
+    def _side_by_side_shift(self):
+        """Sideways offset (mm, patient x) that puts B just beside A, the same for every phase."""
+        lows, highs = [], []
+        for result in ("A", "B"):
+            phase = self._phase(result, self._reference(result))
+            xs = phase["x"][phase["outer"]]
+            if xs.size == 0:
+                xs = phase["x"]
+            lows.append(float(np.min(xs)))
+            highs.append(float(np.max(xs)))
+        return max(highs) - min(lows) + SIDE_BY_SIDE_GAP_MM
+
+    def _centroid(self, result):
+        """Centre (patient mm) of a result's outer LV at its ED reference phase."""
+        phase = self._phase(result, self._reference(result))
+        mask = phase["outer"]
+        if not mask.any():
+            mask = np.ones_like(mask)
+        return np.array([float(np.mean(phase[k][mask])) for k in ("x", "y", "z")])
+
+    def _display_offset(self, mode):
+        """Translation (mm) applied to result B for display; the same for every phase.
+
+        One patient (two segmentations): side by side moves B sideways only; overlaid moves nothing.
+        Two patients have unrelated patient coordinates, so B is moved onto A's position first:
+        side by side then sets it beside A, overlaid places the two LV centres on top of each other."""
+        if same_patient(self.ctx):
+            if mode == MODE_SIDE_BY_SIDE:
+                return np.array([self._side_by_side_shift(), 0.0, 0.0])
+            return np.zeros(3)
+        align = self._centroid("A") - self._centroid("B")
+        if mode != MODE_SIDE_BY_SIDE:
+            return align
+        extent = {}
+        for result in ("A", "B"):
+            phase = self._phase(result, self._reference(result))
+            xs = phase["x"][phase["outer"]] if phase["outer"].any() else phase["x"]
+            extent[result] = (float(np.min(xs)), float(np.max(xs)))
+        # after alignment B is centred on A; push it right until the hearts are a gap apart
+        half_b = 0.5 * (extent["B"][1] - extent["B"][0])
+        half_a = 0.5 * (extent["A"][1] - extent["A"][0])
+        align[0] += half_a + half_b + SIDE_BY_SIDE_GAP_MM
+        return align
+
     def clear_surfaces(self):
         if self.plotter is not None:
             for actor in self.surface_actors.values():
@@ -817,16 +1157,21 @@ class ViewerTab(QWidget):
         """Phases shown for the chosen display mode; returns False when nothing can be drawn."""
         results = self.active_results()
         empty = [r for r in results if not self.phases_by_result.get(r)]
-        self.phases = [] if empty else shared_phases(
-            {r: self.phases_by_result[r] for r in results})
+        if not empty and len(results) == 2 and self._different():
+            self.phases = list(self.phases_by_result["A"])  # slot B follows through phase matching
+        else:
+            self.phases = [] if empty else shared_phases(
+                {r: self.phases_by_result[r] for r in results})
+        if hasattr(self.match_combo, "setEnabled"):
+            self.match_combo.setEnabled(len(results) == 2 and self._different())
         if not self.phases:
             self.clear_surfaces()
             self.phase_slider.setEnabled(False)
             if empty:
-                text = (f"Result {', '.join(empty)} has no segmented phases. Run step 2 (Segment) "
-                        "and save to that result, or check the folders on the Setup tab.")
+                text = (f"Slot {', '.join(empty)} has no segmented phases. Run step 2 (Segment) "
+                        "and save to that slot, or check the folders on the Setup tab.")
             else:
-                text = "Result A and Result B have no phase in common."
+                text = "Slot A and slot B have no phase in common."
             self.info_label.setText(text)
             self.plotter.render()
             return False
@@ -849,6 +1194,8 @@ class ViewerTab(QWidget):
         self.play_button.setText("Play cardiac cycle")
         for cache in (self.phase_cache, self.disp_cache, self.strain_cache):
             cache.clear()
+        self.matcher.clear()
+        self.volume_cache = {}
         self.references = {}
 
         wanted = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
@@ -874,7 +1221,84 @@ class ViewerTab(QWidget):
     def phase_slider_changed(self, _value):
         if self.phases:
             self.phase_label.setText(f"Phase {self.current_phase:02d}")
+            self._sync_ef_slider()
             self.render_timer.start()
+
+    # --- ejection-fraction plot ---
+    def _sync_ef_slider(self):
+        slider = getattr(self, "ef_slider", None)
+        if slider is None:
+            return
+        slider.blockSignals(True)
+        slider.setRange(0, max(len(self.phases) - 1, 0))
+        slider.setValue(self.phase_slider.value())
+        slider.blockSignals(False)
+
+    def ef_slider_changed(self, value):
+        if self.phases and value != self.phase_slider.value():
+            self.phase_slider.setValue(int(value))  # triggers the normal phase update
+
+    def _ef_mode(self):
+        combo = getattr(self, "ef_axis_combo", None)
+        return combo.currentData() if combo is not None else "frame"
+
+    def ef_frame_picked(self, value):
+        """A click in the plot: `value` is a frame number or a cycle position (see the x-axis)."""
+        if not self.phases:
+            return
+        if self._ef_mode() == "cycle":
+            result = self.active_results()[0]
+            phases = list(self.phases_by_result[result])
+            positions = cycle_positions(self._volumes(result))[0]
+            candidates = [(p, positions[phases.index(p)]) for p in self.phases if p in phases]
+            if candidates:
+                distance = [min(abs(pos - value) % 2.0, 2.0 - abs(pos - value) % 2.0)
+                            for _, pos in candidates]
+                self.phase_slider.setValue(self.phases.index(candidates[int(np.argmin(distance))][0]))
+            return
+        self.phase_slider.setValue(nearest_frame_index(self.phases, value))
+
+    def _volumes(self, result):
+        if result not in self.volume_cache:
+            phases = self.phases_by_result.get(result) or []
+            self.volume_cache[result] = np.asarray(cavity_volumes(self._folder(result), phases))
+        return self.volume_cache[result]
+
+    def update_ef_plot(self, results, shown):
+        """Redraw the ejection-fraction curves and report EDV, ESV and the overall EF."""
+        if getattr(self, "ef_plot", None) is None:
+            return
+        curves, cursors, names, lines = {}, {}, {}, []
+        try:
+            for result in results:
+                phases = list(self.phases_by_result[result])
+                volumes = self._volumes(result)
+                reference = self._reference(result)
+                ed_index = phases.index(reference) if reference in phases else int(np.argmax(volumes))
+                ef = ejection_fraction_curve(volumes, ed_index)
+                edv, esv, es_index, overall = ejection_fraction_summary(volumes, ed_index)
+                if self._ef_mode() == "cycle":
+                    positions = cycle_positions(volumes)[0]
+                    order = np.argsort(positions)
+                    xs = np.append(positions[order], 2.0)  # the cycle closes: 2 is ED again
+                    ys = np.append(ef[order], ef[order][0])
+                    curves[result] = (xs, ys)
+                    cursors[result] = float(positions[phases.index(shown[result])]) \
+                        if shown[result] in phases else 0.0
+                else:
+                    curves[result] = (np.asarray(phases, dtype=float), ef)
+                    cursors[result] = float(shown[result])
+                names[result] = slot_name(self.ctx, result)
+                now = ef[phases.index(shown[result])] if shown[result] in phases else float("nan")
+                lines.append(f"{names[result]}: EDV {edv / 1000.0:.1f} mL (frame {phases[ed_index]:02d}), "
+                             f"ESV {esv / 1000.0:.1f} mL (frame {phases[es_index]:02d}), overall EF "
+                             f"{overall:.1f} %  |  this frame {shown[result]:02d}: {now:.1f} %")
+        except Exception as error:  # noqa: BLE001  (the 3D view must not fail because of this plot)
+            curves, cursors, names = {}, {}, {}
+            lines = [f"Ejection fraction not available: {error}"]
+        self.ef_plot.set_data(curves, cursors, names, self._ef_mode())
+        self.ef_label.setText("\n".join(lines))
+        self._sync_ef_slider()
 
     def select_mask(self, phase_data):
         selection = self.surface_combo.currentText()
@@ -896,6 +1320,7 @@ class ViewerTab(QWidget):
             smoothing_mm=self.sdf_spin.value(),
             mesh_iterations=self.iteration_spin.value(),
             relaxation=self.relax_spin.value(),
+            close_ends=self.close_ends_check.isChecked(),
         )
 
         # Displacement vectors on the geometry being displayed (only when something needs them).
@@ -989,15 +1414,19 @@ class ViewerTab(QWidget):
             colouring = self.colouring_combo.currentText()
             selected_surface = self.surface_combo.currentText()
             if colouring == DISTANCE_KEY and len(results) < 2:
-                raise ValueError("Colouring by the distance between results needs both results: "
+                raise ValueError("Colouring by the distance between results needs both slots: "
                                  "choose 'A and B side by side' or 'A and B overlaid'.")
+            if colouring == DISTANCE_KEY and not same_patient(self.ctx):
+                raise ValueError("Distance colouring compares two segmentations of the SAME patient. "
+                                 "The two slots hold different patients (Setup tab).")
 
-            surfaces = {result: self._build_surface(result, phase, geometry_source, colouring)
+            shown = {result: self._phase_of(result, phase) for result in results}
+            surfaces = {result: self._build_surface(result, shown[result], geometry_source, colouring)
                         for result in results}
 
             # Surface distance between the two results (vertex to nearest vertex of the other).
             distance_text = ""
-            if len(results) == 2:
+            if len(results) == 2 and same_patient(self.ctx):
                 mesh_a, mesh_b = surfaces["A"]["mesh"], surfaces["B"]["mesh"]
                 d_ab = cKDTree(np.asarray(mesh_b.points)).query(np.asarray(mesh_a.points))[0]
                 d_ba = cKDTree(np.asarray(mesh_a.points)).query(np.asarray(mesh_b.points))[0]
@@ -1013,13 +1442,12 @@ class ViewerTab(QWidget):
             self.clear_surfaces()
             self.current_meshes = {r: s["mesh"].copy() for r, s in surfaces.items()}  # true position
 
-            if len(results) == 2 and mode == MODE_SIDE_BY_SIDE:
-                # One fixed offset for every phase, taken from the image grid (which does not
-                # change with the cardiac phase), so B only moves when its segmentation does.
-                grid_x = self._phase("A", surfaces["A"]["geometry_phase"])["x"]
-                shift = 0.4 * float(np.max(grid_x) - np.min(grid_x)) + 5.0
-                surfaces["B"]["mesh"].points = (np.asarray(surfaces["B"]["mesh"].points).copy()
-                                                + np.array([shift, 0.0, 0.0]))
+            if len(results) == 2:
+                # One fixed offset for every phase, so B only moves when its segmentation does.
+                offset = self._display_offset(mode)
+                if np.any(offset):
+                    surfaces["B"]["mesh"].points = (np.asarray(surfaces["B"]["mesh"].points).copy()
+                                                    + offset)
 
             for index, result in enumerate(results):
                 self.surface_actors[result] = self._add_surface(
@@ -1032,11 +1460,17 @@ class ViewerTab(QWidget):
             self.plotter.render()
 
             references = ", ".join(f"{r} {surfaces[r]['reference']:02d}" for r in results)
-            self.phase_label.setText(f"Phase {phase:02d}  |  ED reference: {references}")
+            pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)"
+                    if len(results) == 2 and shown["A"] != shown["B"] else f"Phase {phase:02d}")
+            self.phase_label.setText(f"{pair}  |  ED reference: {references}")
             anatomical = colouring in {"Radial strain", "Circumferential strain",
                                        "Longitudinal strain"}
             strain_mode = colouring in STRAIN_KEYS
-            lines = [f"Selected phase: {phase:02d}",
+            names = {r: slot_name(self.ctx, r) for r in results}
+            lines = [f"Open ends: {'closed with flat caps' if self.close_ends_check.isChecked() else 'left open'}",
+                     (f"Selected phase: {phase:02d}" if len(results) < 2 or shown["A"] == shown["B"]
+                      else f"Matched phases: {slot_name(self.ctx, 'A')} {shown['A']:02d} = "
+                           f"{slot_name(self.ctx, 'B')} {shown['B']:02d}"),
                      f"ED reference: {references}",
                      f"Display: {RESULT_MODES[mode][0]}",
                      f"Geometry source: {geometry_source}",
@@ -1048,18 +1482,32 @@ class ViewerTab(QWidget):
                     else "components use patient axes"))
             for result in results:
                 surface = surfaces[result]
-                lines.append(f"Result {result}: {surface['mesh'].n_points:,} points, "
+                stray_voxels = int(np.sum(self._phase(result, surface["geometry_phase"])["stray"]))
+                name = slot_name(self.ctx, result)
+                lines.append((f"{name}: non-LV masks left out: {stray_voxels:,} voxels"
+                              if stray_voxels else f"{name}: no non-LV masks"))
+                lines.append(f"{name}: {surface['mesh'].n_points:,} points, "
                              f"{surface['mesh'].n_cells:,} triangles, geometry phase "
                              f"{surface['geometry_phase']:02d}, voxel spacing (mm) "
                              f"{tuple(round(v, 3) for v in surface['spacing'])}")
             if len(results) == 2:
-                lines.append({MODE_SIDE_BY_SIDE: "Result B is shifted sideways for display "
-                                                 "(axes labels belong to Result A).",
-                              MODE_OVERLAID: "Result A: translucent blue surface, "
-                                             "Result B: orange wire frame."}.get(mode, ""))
+                different = not same_patient(self.ctx)
+                lines.append({MODE_SIDE_BY_SIDE: f"{slot_name(self.ctx, 'B')} is shifted for display "
+                                                 f"(axis labels belong to {slot_name(self.ctx, 'A')})"
+                                                 + ("; the two patients are placed beside each other."
+                                                    if different else "."),
+                              MODE_OVERLAID: f"{slot_name(self.ctx, 'A')}: translucent blue surface, "
+                                             f"{slot_name(self.ctx, 'B')}: orange wire frame"
+                                             + (" (LV centres placed on top of each other; "
+                                                "different patients)." if different else ".")
+                              }.get(mode, ""))
+                if different:
+                    lines.append("Different patients: phases are matched by phase number, not by "
+                                 "time in the cardiac cycle.")
             if geometry_source == "Displacement-deformed ED":
                 lines.append(f"Deformation scale: {self.deformation_scale_spin.value():.2f}x")
             self.info_label.setText("\n".join(line for line in lines if line) + distance_text)
+            self.update_ef_plot(results, shown)
             success = True
 
         except Exception as error:  # noqa: BLE001
@@ -1088,7 +1536,7 @@ class ViewerTab(QWidget):
         for result, mesh in self.current_meshes.items():
             mesh_dir = Path(self._folder(result)) / "SDF_Meshes"
             mesh_dir.mkdir(parents=True, exist_ok=True)
-            output_file = mesh_dir / (f"Phase_{self.current_phase:02d}_Result_{result}_"
+            output_file = mesh_dir / (f"Phase_{self._phase_of(result, self.current_phase):02d}_Result_{result}_"
                                       f"{tag(self.surface_combo)}_{tag(self.geometry_source_combo)}_"
                                       f"{tag(self.colouring_combo)}_SDF.vtp")
             mesh.save(str(output_file))

@@ -23,10 +23,13 @@ from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -37,10 +40,15 @@ from PyQt5.QtWidgets import (
 # shared code: FatCats_Main registers itself under this name when run as a script
 from FatCats_Main import (
     NPZ_FILENAME,
+    PHASE_MATCH_MODES,
+    PhaseMatcher,
     RESULT_KEYS,
     list_phases,
     load_phase,
+    same_patient,
     shared_phases,
+    slot_name,
+    split_lv_and_stray,
 )
 
 
@@ -61,6 +69,10 @@ MYOCARDIUM_RGB = np.array([235, 90, 90], dtype=np.float32)
 
 
 CAVITY_RGB = np.array([60, 190, 120], dtype=np.float32)
+
+
+# masks that are not part of the LV (kept out of the 3D viewer, highlighted here)
+STRAY_RGB = np.array([230, 60, 230], dtype=np.float32)
 
 
 # colours that identify the two results in the outline comparison panel
@@ -121,13 +133,16 @@ def window_to_uint8(image):
     return (np.clip((image - lo) / (hi - lo), 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
-def render_segmentation(gray, labels, alpha, show_myo, show_cav, contours, labels_only):
+def render_segmentation(gray, labels, alpha, show_myo, show_cav, contours, labels_only,
+                        stray=None, show_stray=False):
     base = np.zeros(gray.shape + (3,), np.float32) if labels_only \
         else np.repeat(gray[..., None], 3, axis=2).astype(np.float32)
-    for value, colour, show in ((1, MYOCARDIUM_RGB, show_myo), (2, CAVITY_RGB, show_cav)):
+    layers = [(labels == 1, MYOCARDIUM_RGB, show_myo), (labels == 2, CAVITY_RGB, show_cav)]
+    if stray is not None:
+        layers.append((np.asarray(stray, dtype=bool), STRAY_RGB, show_stray))
+    for mask, colour, show in layers:
         if not show:
             continue
-        mask = labels == value
         if not mask.any():
             continue
         if contours:
@@ -198,6 +213,9 @@ def load_labels_only(folder, phase):
     """Just the label volume of one phase (fast: skips the coordinate grids)."""
     with np.load(Path(folder) / f"Phase_{phase:02d}" / NPZ_FILENAME, allow_pickle=False) as data:
         labels = data["labels"].copy()
+    # agreement is judged on the LV only; stray masks must not count for either result
+    _, _, stray = split_lv_and_stray(labels, labels > 0, labels == 2)
+    labels = np.where(stray, 0, labels).astype(labels.dtype)
     labels.setflags(write=False)
     return labels
 
@@ -242,6 +260,8 @@ class CompareTab(QWidget):
         self.phases_by_result = {key: [] for key in RESULT_KEYS}
         self.data = {}
         self.data_phase = None
+        self.phase_of = {}  # phase number shown for each slot (differs between two patients)
+        self.matcher = PhaseMatcher(ctx)
         self._loaded = False
 
         self.play_timer = QTimer(self)
@@ -254,7 +274,7 @@ class CompareTab(QWidget):
 
         panels = QHBoxLayout()
         self.left = ImagePanel("DICOM")
-        self.panels = {key: ImagePanel(f"Result {key}") for key in RESULT_KEYS}
+        self.panels = {key: ImagePanel(f"Slot {key}") for key in RESULT_KEYS}
         self.diff_panel = ImagePanel("A vs B outlines")
         panels.addWidget(self.left, 1)
         for key in RESULT_KEYS:
@@ -275,9 +295,37 @@ class CompareTab(QWidget):
         row.addWidget(self.phase_label)
         sliders.addRow("Cardiac phase", row)
         row = QHBoxLayout()
+        self.match_combo = QComboBox()
+        for key, label in PHASE_MATCH_MODES:
+            self.match_combo.addItem(label, key)
+        self.match_combo.setToolTip(
+            "Two patients: the phase slider follows slot A, and slot B shows the phase that matches "
+            "it. ED/ES landmarks line up end diastole and end systole (largest and smallest LV "
+            "cavity), so different heart rates still match.")
+        self.match_combo.currentIndexChanged.connect(self._match_changed)
+        self.match_button = QPushButton("Show matching table")
+        self.match_button.clicked.connect(self.show_match_table)
+        row.addWidget(self.match_combo, 1)
+        row.addWidget(self.match_button)
+        self.match_row = QWidget()
+        self.match_row.setLayout(row)
+        self.match_title = QLabel("Match phases by")
+        sliders.addRow(self.match_title, self.match_row)
+        row = QHBoxLayout()
         row.addWidget(self.slice_slider, 1)
         row.addWidget(self.slice_label)
         sliders.addRow("Slice (ordered by position)", row)
+        row = QHBoxLayout()
+        self.slice_slider_b = QSlider(Qt.Horizontal)
+        self.slice_slider_b.setTickPosition(QSlider.TicksBelow)
+        self.slice_slider_b.valueChanged.connect(self.update_view)
+        self.slice_label_b = QLabel("-")
+        row.addWidget(self.slice_slider_b, 1)
+        row.addWidget(self.slice_label_b)
+        self.slice_row_b = QWidget()
+        self.slice_row_b.setLayout(row)
+        self.slice_title_b = QLabel("Slice, slot B (different patient)")
+        sliders.addRow(self.slice_title_b, self.slice_row_b)
         layout.addLayout(sliders)
 
         options = QHBoxLayout()
@@ -290,11 +338,15 @@ class CompareTab(QWidget):
         self.cav_check.setChecked(True)
         self.contour_check = QCheckBox("Outlines only")
         self.labels_check = QCheckBox("Labels only (no image)")
+        self.stray_check = QCheckBox("Highlight non-LV masks")
+        self.stray_check.setChecked(True)
+        self.stray_check.setToolTip("Masks that are not part of the LV are drawn in magenta. "
+                                    "They are left out of the 3D viewer and the Dice scores.")
         self.crop_check = QCheckBox("Zoom to LV")
-        self.diff_check = QCheckBox("A vs B outline panel")
+        self.diff_check = QCheckBox("A vs B outline panel (same patient)")
         self.diff_check.setChecked(True)
         for box in (self.myo_check, self.cav_check, self.contour_check,
-                    self.labels_check, self.crop_check, self.diff_check):
+                    self.labels_check, self.stray_check, self.crop_check, self.diff_check):
             box.stateChanged.connect(self.update_view)
             options.addWidget(box)
         options.addWidget(QLabel("Overlay opacity"))
@@ -335,18 +387,55 @@ class CompareTab(QWidget):
             return
         self.data = {}
         self.data_phase = None
+        self.matcher.clear()
         load_labels_only.cache_clear()
         previous = self.phases[self.phase_slider.value()] if self.phases else None
         for key in RESULT_KEYS:
             folder = Path(self.ctx.result_dir(key))
             self.phases_by_result[key] = list_phases(folder) if folder.is_dir() else []
-        self.phases = shared_phases(self.phases_by_result)
+        self.phases = self._phase_list()
         self.phase_slider.blockSignals(True)
         self.phase_slider.setRange(0, max(len(self.phases) - 1, 0))
         if previous in self.phases:
             self.phase_slider.setValue(self.phases.index(previous))
         self.phase_slider.blockSignals(False)
         self.update_view()
+
+    def _different(self):
+        """True when both slots hold results and they are different patients."""
+        return len(self.available_results()) == 2 and not same_patient(self.ctx)
+
+    def _phase_list(self):
+        """Phases on the slider: those both results have, or - for two patients - slot A's."""
+        if self._different():
+            return list(self.phases_by_result["A"])
+        return shared_phases(self.phases_by_result)
+
+    def _match_changed(self, *_):
+        self.data_phase = None
+        self.update_view()
+
+    def show_match_table(self):
+        if not self._different():
+            QMessageBox.information(self, "Phase matching", "Phase matching is only used when the "
+                                    "two slots hold different patients.")
+            return
+        try:
+            text = self.matcher.table(self.match_combo.currentData(), self.phases_by_result["A"],
+                                      self.phases_by_result["B"], slot_name(self.ctx, "A"),
+                                      slot_name(self.ctx, "B"))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Phase matching", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Matched cardiac phases")
+        layout = QVBoxLayout(dialog)
+        view = QPlainTextEdit(text)
+        view.setReadOnly(True)
+        view.setStyleSheet("font-family: Consolas, 'Courier New', monospace;")
+        layout.addWidget(view)
+        dialog.resize(720, 520)
+        dialog.exec_()
 
     def toggle_play(self):
         if self.play_timer.isActive():
@@ -360,16 +449,26 @@ class CompareTab(QWidget):
         self.phase_slider.setValue((self.phase_slider.value() + 1) % len(self.phases))
 
     def _get_data(self, phase):
-        if self.data_phase != phase:
-            self.data = {key: load_phase(self.ctx.result_dir(key), phase)
-                         for key in self.available_results()}
-            self.data_phase = phase
+        mode = self.match_combo.currentData()
+        if self.data_phase != (phase, mode):
+            results = self.available_results()
+            self.phase_of = {key: phase for key in results}
+            if self._different():
+                self.phase_of["B"] = self.matcher.partner(
+                    mode, phase, self.phases_by_result["A"], self.phases_by_result["B"])
+            self.data = {key: load_phase(self.ctx.result_dir(key), self.phase_of[key])
+                         for key in results}
+            self.data_phase = (phase, mode)
         return self.data
 
     def show_all_dice(self):
+        if not same_patient(self.ctx):
+            QMessageBox.information(self, "Dice", "The two slots hold different patients, so their "
+                                    "segmentations cannot be compared voxel by voxel.")
+            return
         if len(self.available_results()) < 2:
-            QMessageBox.information(self, "Dice", "Needs two results: segment with one model into "
-                                    "Result A and another into Result B (step 2).")
+            QMessageBox.information(self, "Dice", "Needs two results of the same patient: segment "
+                                    "with one model into slot A and another into slot B (step 2).")
             return
         try:
             per_phase, skipped = dice_all_phases(self.ctx.result_dir("A"), self.ctx.result_dir("B"),
@@ -397,12 +496,19 @@ class CompareTab(QWidget):
         for key in RESULT_KEYS:
             self.panels[key].setVisible(key in results or not results)
         both = len(results) == 2
-        self.diff_panel.setVisible(both and self.diff_check.isChecked())
-        self.dice_button.setEnabled(both)
+        different = both and not same_patient(self.ctx)  # two patients: each has its own images
+        same = both and not different
+        self.left.setVisible(not different)
+        self.diff_panel.setVisible(same and self.diff_check.isChecked())
+        self.dice_button.setEnabled(same)
+        self.slice_row_b.setVisible(different)
+        self.slice_title_b.setVisible(different)
+        self.match_row.setVisible(different)
+        self.match_title.setVisible(different)
 
         if not self.phases:
             if len(results) == 2:
-                msg = "Result A and Result B have no phase in common."
+                msg = "Slot A and slot B have no phase in common."
             else:
                 msg = ("No segmented data found.\nRun step 2 (Segment) or check the result folders "
                        "on the Setup tab.")
@@ -415,83 +521,117 @@ class CompareTab(QWidget):
         phase = self.phases[self.phase_slider.value()]
         try:
             data = self._get_data(phase)
-            first = data[results[0]]
             slice_counts = {key: data[key]["labels"].shape[0] for key in results}
-            nz = min(slice_counts.values())
-            if self.slice_slider.maximum() != nz - 1:
-                self.slice_slider.blockSignals(True)
-                self.slice_slider.setRange(0, nz - 1)
-                self.slice_slider.blockSignals(False)
-            k = min(self.slice_slider.value(), nz - 1)
 
-            if k >= len(first["source_files"]):
-                raise ValueError("Phase file has no source_files entry for this slice.")
-            source = first["source_files"][k]
-            if not Path(source).is_file():
-                raise FileNotFoundError(f"DICOM not found: {source}")
-            image = np.asarray(read_pixels(source))
+            # slice index per slot: one shared slider for one patient, one slider each for two
+            sliders = {results[0]: self.slice_slider}
+            for key in results[1:]:
+                sliders[key] = self.slice_slider_b if different else self.slice_slider
+            if different:
+                counts = dict(slice_counts)
+            else:
+                counts = {key: min(slice_counts.values()) for key in results}
+            index = {}
+            for key in results:
+                slider = sliders[key]
+                if slider.maximum() != counts[key] - 1:
+                    slider.blockSignals(True)
+                    slider.setRange(0, counts[key] - 1)
+                    slider.blockSignals(False)
+                index[key] = min(slider.value(), counts[key] - 1)
 
             notes = []
-            if len(set(slice_counts.values())) > 1:
+            if same and len(set(slice_counts.values())) > 1:
                 notes.append(f"WARNING: the results have different slice counts {slice_counts}; "
                              "slices may not correspond.")
-            labels = {}
+            sources, images, labels = {}, {}, {}
             for key in results:
+                k = index[key]
+                files = data[key]["source_files"]
+                if k >= len(files):
+                    raise ValueError(f"Slot {key}: phase file has no source_files entry for slice {k + 1}.")
+                sources[key] = files[k]
+                if not Path(files[k]).is_file():
+                    raise FileNotFoundError(f"DICOM not found: {files[k]}")
+                images[key] = np.asarray(read_pixels(files[k]))
                 labels[key] = data[key]["labels"][k]
-                if image.shape != labels[key].shape:
-                    raise ValueError(f"Image {image.shape} and result {key} labels "
+                if images[key].shape != labels[key].shape:
+                    raise ValueError(f"Slot {key}: image {images[key].shape} and labels "
                                      f"{labels[key].shape} differ in size.")
-                other_source = data[key]["source_files"][k] if k < len(data[key]["source_files"]) \
-                    else None
-                if other_source is not None and other_source != source:
-                    notes.append(f"WARNING: result {key} used a different DICOM file for this "
-                                 f"slice:\n{other_source}")
+            if same and len(results) == 2 and sources["A"] != sources["B"]:
+                notes.append("WARNING: the two results used different DICOM files for this "
+                             f"slice:\nA: {sources['A']}\nB: {sources['B']}")
 
-            rows = slice(0, image.shape[0])
-            cols = slice(0, image.shape[1])
-            if self.crop_check.isChecked():
-                union = np.zeros(image.shape, dtype=bool)
-                for key in results:
-                    union |= data[key]["outer"].any(axis=0)
-                if union.any():
-                    r = np.flatnonzero(union.any(axis=1))
-                    c = np.flatnonzero(union.any(axis=0))
-                    margin = 25
-                    rows = slice(max(r[0] - margin, 0), min(r[-1] + margin + 1, image.shape[0]))
-                    cols = slice(max(c[0] - margin, 0), min(c[-1] + margin + 1, image.shape[1]))
+            def window(key):
+                """Rows/columns to show for one slot (whole image, or zoomed to the LV)."""
+                shape = images[key].shape
+                rows, cols = slice(0, shape[0]), slice(0, shape[1])
+                if self.crop_check.isChecked():
+                    keys = results if not different else [key]
+                    union = np.zeros(shape, dtype=bool)
+                    for other in keys:
+                        union |= data[other]["outer"].any(axis=0)
+                    if union.any():
+                        r = np.flatnonzero(union.any(axis=1))
+                        c = np.flatnonzero(union.any(axis=0))
+                        margin = 25
+                        rows = slice(max(r[0] - margin, 0), min(r[-1] + margin + 1, shape[0]))
+                        cols = slice(max(c[0] - margin, 0), min(c[-1] + margin + 1, shape[1]))
+                return rows, cols
 
-            gray = window_to_uint8(image)
-            self.left.set_image(np.repeat(gray[..., None], 3, axis=2)[rows, cols])
+            gray = {key: window_to_uint8(images[key]) for key in results}
+            first = results[0]
+            if not different:
+                rows, cols = window(first)
+                self.left.set_image(np.repeat(gray[first][..., None], 3, axis=2)[rows, cols])
             for key in results:
                 rendered = render_segmentation(
-                    gray, labels[key], self.alpha_slider.value() / 100.0,
+                    gray[key], labels[key], self.alpha_slider.value() / 100.0,
                     self.myo_check.isChecked(), self.cav_check.isChecked(),
-                    self.contour_check.isChecked(), self.labels_check.isChecked())
+                    self.contour_check.isChecked(), self.labels_check.isChecked(),
+                    stray=data[key]["stray"][index[key]], show_stray=self.stray_check.isChecked())
+                rows, cols = window(key)
                 self.panels[key].set_image(rendered[rows, cols])
                 model = data[key]["model"]
-                self.panels[key].set_title(f"Result {key}" + (f": {model}" if model else ""))
-            if both and self.diff_check.isChecked():
+                self.panels[key].set_title(slot_name(self.ctx, key) + (f": {model}" if model else ""))
+            if same and self.diff_check.isChecked():
+                rows, cols = window(first)
                 self.diff_panel.set_image(render_outline_comparison(
-                    gray, labels["A"], labels["B"], self.myo_check.isChecked(),
+                    gray[first], labels["A"], labels["B"], self.myo_check.isChecked(),
                     self.cav_check.isChecked())[rows, cols])
-                self.diff_panel.set_title("Outlines: A blue, B orange")
+                self.diff_panel.set_title(
+                    f"Outlines: {slot_name(self.ctx, 'A')} blue, {slot_name(self.ctx, 'B')} orange")
 
-            trigger = first["trigger_times"]
-            position = first["slice_positions"]
             self.phase_label.setText(f"{phase:02d}  ({self.phase_slider.value() + 1}/{len(self.phases)})")
-            self.slice_label.setText(f"{k + 1}/{nz}")
-            lines = [f"Phase {phase:02d}  |  slice {k + 1}/{nz}"
-                     + (f"  |  position {position[k]:.1f} mm" if position is not None else "")
-                     + (f"  |  trigger {trigger[k]:.0f} ms" if trigger is not None else "")]
+            self.slice_label.setText(f"{index[first] + 1}/{counts[first]}")
+            if different:
+                self.slice_label_b.setText(f"{index[results[1]] + 1}/{counts[results[1]]}")
+            if different:
+                lines = [f"Phase {self.phase_of['A']:02d} of {slot_name(self.ctx, 'A')}  =  phase "
+                         f"{self.phase_of['B']:02d} of {slot_name(self.ctx, 'B')}  (matched by "
+                         f"{self.match_combo.currentText().split(' (')[0].lower()})"]
+            else:
+                lines = [f"Phase {phase:02d}"]
             for key in results:
-                lines.append(f"Result {key}: myocardium {int(np.sum(labels[key] == 1))} px, "
-                             f"cavity {int(np.sum(labels[key] == 2))} px")
-            if both:
+                k = index[key]
+                trigger = data[key]["trigger_times"]
+                position = data[key]["slice_positions"]
+                stray_total = int(np.sum(data[key]["stray"]))
+                lines.append(
+                    f"{slot_name(self.ctx, key)} (slot {key}): slice {k + 1}/{counts[key]}"
+                    + (f", position {position[k]:.1f} mm" if position is not None else "")
+                    + (f", trigger {trigger[k]:.0f} ms" if trigger is not None else "")
+                    + f" | myocardium {int(np.sum(labels[key] == 1))} px, "
+                      f"cavity {int(np.sum(labels[key] == 2))} px"
+                    + (f", non-LV masks {int(np.sum(data[key]['stray'][k]))} px on this slice "
+                       f"({stray_total} in the phase; left out of 3D)" if stray_total else ""))
+            if same:
+                nz = counts[first]
                 lines.append("Dice A vs B, this slice: " + format_dice(label_dice(labels["A"], labels["B"])))
                 lines.append("Dice A vs B, whole phase: " + format_dice(
                     label_dice(data["A"]["labels"][:nz], data["B"]["labels"][:nz])))
             lines.extend(notes)
-            lines.append(source)
+            lines.extend(sources[key] for key in results)
             self.info.setText("\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self.play_timer.stop()

@@ -28,11 +28,11 @@ from PyQt5.QtWidgets import (
 from FatCats_Main import (
     DISPLACEMENT_FILENAME,
     RESULT_KEYS,
-    RESULT_LABELS,
     TaskTab,
     detect_ed_phase,
     list_phases,
     load_phase,
+    slot_name,
 )
 
 
@@ -258,8 +258,8 @@ class DisplacementTab(TaskTab):
             "(optionally) an inverse phase\u2192ED field on the phase grid, in patient-coordinate mm.")
         self.result_combo = QComboBox()
         for key in RESULT_KEYS:
-            self.result_combo.addItem(RESULT_LABELS[key], key)
-        self.result_combo.addItem("Both results (A, then B)", "AB")
+            self.result_combo.addItem(f"Slot {key}", key)
+        self.result_combo.addItem("Both slots (A, then B)", "AB")
         self.form.addRow("Compute displacement for", self.result_combo)
         self.auto_check = QCheckBox("Detect ED automatically (largest LV cavity volume)")
         self.auto_check.setChecked(True)
@@ -291,7 +291,7 @@ class DisplacementTab(TaskTab):
         for key in keys:
             folder = self.ctx.result_dir(key)
             if not list_phases(folder):
-                raise ValueError(f"No segmented phases found for result {key} in:\n{folder}\n\n"
+                raise ValueError(f"No segmented phases found for slot {key} in:\n{folder}\n\n"
                                  "Run step 2 (Segment) first, or check the folders on the Setup tab.")
             folders.append((key, folder))
         settings = (None if self.auto_check.isChecked() else self.ref_spin.value(),
@@ -303,7 +303,7 @@ class DisplacementTab(TaskTab):
             for key, folder in folders:
                 ctl.check()
                 if len(folders) > 1:
-                    ctl.log(f"\n===== Result {key}: {folder} =====")
+                    ctl.log(f"\n===== Slot {key} ({slot_name(self.ctx, key)}): {folder} =====")
                 summary[key] = run_displacement(ctl, folder, *settings)
             return summary
         return job

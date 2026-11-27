@@ -18,16 +18,21 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QMessageBox,
 )
 
 # shared code: FatCats_Main registers itself under this name when run as a script
 from FatCats_Main import (
     APP_NAME,
+    RESULT_KEYS,
     TaskTab,
     get_float,
     get_int,
     get_slice_coordinate,
+    slot_name,
+    slot_raw,
+    slot_reorg,
 )
 
 
@@ -246,17 +251,41 @@ class ReorganiseTab(TaskTab):
             "Copies the raw DICOM files into SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING / DERIVED "
             "folders, with SAX and flow images grouped into Phase_XX folders by TriggerTime rank. "
             "Originals are never moved. A grouping_report.csv is written to the output folder.")
+        self.slot_combo = QComboBox()
+        for key in RESULT_KEYS:
+            self.slot_combo.addItem(f"Slot {key}", key)
+        self.slot_combo.addItem("Both slots", "AB")
+        self.slot_combo.setToolTip("Slot A and B can hold two different patients (set their raw and "
+                                   "re-organised folders on the Setup tab).")
+        self.form.addRow("Re-organise images of", self.slot_combo)
         self.clear_check = QCheckBox("Delete the previous output folder first")
         self.clear_check.setToolTip("Only tick this if the output folder holds generated results only.")
         self.form.addRow(self.clear_check)
 
     def make_job(self):
-        raw, out = self.ctx.raw_dir, self.ctx.reorg_dir
-        if not Path(raw).is_dir():
-            raise ValueError(f"Raw DICOM folder not found:\n{raw}\n\nSet it on the Setup tab.")
+        jobs, seen = [], set()
+        for key in self.slot_combo.currentData():  # "A", "B" or "AB"
+            raw, out = slot_raw(self.ctx, key), slot_reorg(self.ctx, key)
+            if (raw, out) in seen:  # both slots use the same images: do it once
+                continue
+            seen.add((raw, out))
+            if not Path(raw).is_dir():
+                raise ValueError(f"Raw DICOM folder of slot {key} not found:\n{raw}\n\n"
+                                 "Set it on the Setup tab.")
+            jobs.append((key, raw, out))
         clear = self.clear_check.isChecked()
         if clear and QMessageBox.question(
                 self, APP_NAME,
-                f"This will permanently delete:\n\n{out}\n\nContinue?") != QMessageBox.Yes:
+                "This will permanently delete:\n\n" + "\n".join(out for _, _, out in jobs)
+                + "\n\nContinue?") != QMessageBox.Yes:
             return None
-        return lambda ctl: reorganise_dicoms(ctl, raw, out, clear)
+
+        def job(ctl):
+            summary = {}
+            for key, raw, out in jobs:
+                ctl.check()
+                if len(jobs) > 1:
+                    ctl.log(f"\n===== Slot {key} ({slot_name(self.ctx, key)}) =====")
+                summary[key] = reorganise_dicoms(ctl, raw, out, clear)
+            return summary
+        return job
