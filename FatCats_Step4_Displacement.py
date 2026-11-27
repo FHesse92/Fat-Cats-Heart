@@ -19,6 +19,7 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QSpinBox,
 )
@@ -26,6 +27,8 @@ from PyQt5.QtWidgets import (
 # shared code: FatCats_Main registers itself under this name when run as a script
 from FatCats_Main import (
     DISPLACEMENT_FILENAME,
+    RESULT_KEYS,
+    RESULT_LABELS,
     TaskTab,
     detect_ed_phase,
     list_phases,
@@ -253,6 +256,11 @@ class DisplacementTab(TaskTab):
             "DICOM intensities referenced by the segmentation files. Saves lv_displacement.npz "
             "beside each phase's lv_3d_grid.npz: a forward ED\u2192phase field on the ED grid and "
             "(optionally) an inverse phase\u2192ED field on the phase grid, in patient-coordinate mm.")
+        self.result_combo = QComboBox()
+        for key in RESULT_KEYS:
+            self.result_combo.addItem(RESULT_LABELS[key], key)
+        self.result_combo.addItem("Both results (A, then B)", "AB")
+        self.form.addRow("Compute displacement for", self.result_combo)
         self.auto_check = QCheckBox("Detect ED automatically (largest LV cavity volume)")
         self.auto_check.setChecked(True)
         self.form.addRow(self.auto_check)
@@ -278,13 +286,27 @@ class DisplacementTab(TaskTab):
         self.form.addRow(self.skip_check)
 
     def make_job(self):
-        if not list_phases(self.ctx.grid_dir):
-            raise ValueError("No segmented phases found. Run step 2 (Segment) first, or check the "
-                             "LV 3D grid folder on the Setup tab.")
-        args = (self.ctx.grid_dir, None if self.auto_check.isChecked() else self.ref_spin.value(),
-                self.iter_spin.value(), self.smooth_spin.value(),
-                self.inverse_check.isChecked(), self.skip_check.isChecked())
-        return lambda ctl: run_displacement(ctl, *args)
+        keys = list(self.result_combo.currentData())  # "A", "B" or "AB"
+        folders = []
+        for key in keys:
+            folder = self.ctx.result_dir(key)
+            if not list_phases(folder):
+                raise ValueError(f"No segmented phases found for result {key} in:\n{folder}\n\n"
+                                 "Run step 2 (Segment) first, or check the folders on the Setup tab.")
+            folders.append((key, folder))
+        settings = (None if self.auto_check.isChecked() else self.ref_spin.value(),
+                    self.iter_spin.value(), self.smooth_spin.value(),
+                    self.inverse_check.isChecked(), self.skip_check.isChecked())
+
+        def job(ctl):
+            summary = {}
+            for key, folder in folders:
+                ctl.check()
+                if len(folders) > 1:
+                    ctl.log(f"\n===== Result {key}: {folder} =====")
+                summary[key] = run_displacement(ctl, folder, *settings)
+            return summary
+        return job
 
     def after_success(self, result):
         self.ctx.grid_changed.emit()

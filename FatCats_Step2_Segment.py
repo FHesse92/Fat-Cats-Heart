@@ -1,14 +1,18 @@
 """
 Fat Cat's Heart - STEP 2: FCN segmentation
 ==========================================
-Runs the outer- and inner-contour FCN models on every short-axis cine image
-(labels: 0 background, 1 myocardium, 2 LV cavity) and writes one 3D grid per cardiac phase:
+Segments every short-axis cine image with the model chosen on the tab and writes one 3D grid
+per cardiac phase (labels: 0 background, 1 myocardium, 2 LV cavity):
 
     <LV 3D grid folder>/Phase_XX/lv_3d_grid.npz
 
-Self-contained: the FCN model (formerly FCN_Model.py) and the crop/reshape helpers
-(formerly Helpers.py) are included below. Only TensorFlow/Keras must be installed, and it is
-imported when you press Run, not when the app starts.
+Models (choose on the tab; each framework is imported only when you press Run):
+  - FCN (built-in): the original outer/inner-contour FCN, code of FCN_Model.py and Helpers.py
+    included below. Needs TensorFlow/Keras and the two .h5 weights files.
+  - CineMA (cine MRI foundation model, mathpluscode/CineMA, MIT licence): a 3D network fine-tuned
+    for short-axis segmentation. Needs PyTorch and the 'cinema' package; the weights are downloaded
+    from Hugging Face on first use. Its LV myocardium and LV cavity labels are converted to the
+    same outer/inner masks as the FCN; the RV label is ignored.
 
 Backend: segment_short_axis(ctl, ...)
 GUI:     SegmentTab (loaded by FatCats_Main)
@@ -24,16 +28,23 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from scipy.ndimage import label as label_regions
+
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QLabel,
+    QMessageBox,
     QSpinBox,
 )
 
 # shared code: FatCats_Main registers itself under this name when run as a script
 from FatCats_Main import (
+    APP_NAME,
     DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
+    RESULT_KEYS,
+    RESULT_LABELS,
     TaskTab,
     get_float,
     get_int,
@@ -566,7 +577,7 @@ def make_physical_grid(records, volume_shape):
 # ============================================================
 
 
-def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv):
+def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=""):
     records.sort(key=lambda r: (r["slice_coordinate"] is None,
                                 r["slice_coordinate"] if r["slice_coordinate"] is not None else 0.0,
                                 r["path"].name))
@@ -600,6 +611,7 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv):
         image_orientations=np.stack([r["orientation"] for r in records]),
         pixel_spacings=np.stack([r["pixel_spacing"] for r in records]),
         source_files=np.asarray([str(r["path"]) for r in records]),
+        segmentation_model=np.asarray(str(model_name)),
     )
 
     if export_csv:
@@ -616,34 +628,37 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv):
             f"myocardium voxels={int(np.sum(labels == 1))}, cavity voxels={int(np.sum(labels == 2))}")
 
 
-def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
-                       gpu, crop_size, batch_size, require_sax, export_csv):
-    """FCN segmentation of every SAX image, then one 3D labelled grid per cardiac phase."""
-    source_dir, grid_dir = Path(source_dir), Path(grid_dir)
-    if not source_dir.is_dir():
-        raise FileNotFoundError(f"Input directory not found: {source_dir}")
-    for weights in (outer_weights, inner_weights):
-        if not Path(weights).is_file():
-            raise FileNotFoundError(f"Model weights not found: {weights}")
+# ============================================================
+# MODEL CHOICE
+# ============================================================
 
-    # --- choose the GPU, then import TensorFlow (fail early, before the slow scan) ---
-    if gpu.strip():
-        if "tensorflow" in sys.modules:
-            ctl.log("NOTE: TensorFlow is already loaded in this session; the GPU setting "
-                    "only takes effect after restarting the app.")
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = gpu.strip()
-    try:
-        fcn_model = get_fcn_model_builder()
-    except ImportError as exc:
-        raise ImportError(
-            f"TensorFlow/Keras could not be imported ({exc}). "
-            "Install it (pip install tensorflow) to run segmentation."
-        ) from exc
+MODEL_FCN = "fcn"
+MODEL_CINEMA = "cinema"
+MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA)
+MODEL_LABELS = {
+    MODEL_FCN: "FCN (built-in, LVSC weights)",
+    MODEL_CINEMA: "CineMA (foundation model, 3D)",
+}
 
-    series = load_short_axis_series(ctl, source_dir, require_sax)
-    all_records = [r for records in series.values() for r in records]
 
+def select_gpu(ctl, gpu, framework):
+    """Apply the CUDA device chosen on the Setup tab. Only effective before the framework loads."""
+    if not gpu.strip():
+        return
+    if framework in sys.modules:
+        ctl.log(f"NOTE: {framework} is already loaded in this session; the GPU setting "
+                "only takes effect after restarting the app.")
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu.strip()
+
+
+# ============================================================
+# FCN PREDICTION (unchanged logic from the original script)
+# ============================================================
+
+def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
+                      crop_size, batch_size):
+    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] with the FCN models."""
     input_shape = (crop_size, crop_size, 1)
     ctl.log("Loading FCN models...")
     outer_model = fcn_model(input_shape, 2, weights=str(outer_weights))
@@ -688,6 +703,272 @@ def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
         record["inner_mask"] = inner
         record["labels"] = myocardium + 2 * inner  # 0 bg, 1 myocardium, 2 cavity
 
+
+# ============================================================
+# CINEMA PREDICTION (3D foundation model; PyTorch + 'cinema' package, imported on first use)
+# ============================================================
+# Follows examples/inference/segmentation_sax.py of github.com/mathpluscode/CineMA:
+#   - one 3D volume per cardiac phase, array order (x, y, z) with x = image column, y = image row
+#   - min-max intensity scaling to 0..1 (MONAI ScaleIntensity), then padding at the end to
+#     (192, 192, 16)
+#   - output classes: 0 background, 1 right ventricle, 2 myocardium, 3 left ventricle cavity
+# Images larger than 192 px are centre-cropped (the example script only pads); volumes with more
+# than 16 slices are predicted in windows of 16 slices.
+
+CINEMA_REPO = "mathpluscode/CineMA"
+CINEMA_VIEW = "sax"
+CINEMA_INPUT_SIZE = (192, 192, 16)
+CINEMA_DATASETS = (
+    ("acdc", "ACDC"),
+    ("mnms", "M&Ms (multi-centre)"),
+    ("mnms2", "M&Ms2"),
+)
+CINEMA_SEEDS = (0, 1, 2)
+CINEMA_MYOCARDIUM, CINEMA_CAVITY = 2, 3  # label numbers in the network output
+
+ORIENTATIONS = (
+    "As stored in the DICOM",
+    "Transpose (swap rows and columns)",
+    "Flip rows (up-down)",
+    "Flip columns (left-right)",
+    "Rotate 90 degrees",
+    "Rotate 180 degrees",
+    "Rotate 270 degrees",
+    "Transpose + rotate 180 degrees",
+)
+
+
+def apply_orientation(array, index, inverse=False):
+    """One of the 8 flips/rotations of a 2D array; inverse=True undoes it."""
+    a = np.asarray(array)
+    if index == 0:
+        return a
+    if index == 1:
+        return a.T
+    if index == 2:
+        return a[::-1, :]
+    if index == 3:
+        return a[:, ::-1]
+    if index == 4:
+        return np.rot90(a, 3 if inverse else 1)
+    if index == 5:
+        return a[::-1, ::-1]
+    if index == 6:
+        return np.rot90(a, 1 if inverse else 3)
+    if index == 7:
+        return a.T[::-1, ::-1]
+    raise ValueError(f"Unknown orientation index {index}")
+
+
+def cinema_scale(volume):
+    """Min-max scaling to 0..1 (a constant volume becomes all zeros)."""
+    volume = np.asarray(volume, dtype=np.float32)
+    low, high = float(volume.min()), float(volume.max())
+    if high - low < 1e-8:
+        return np.zeros_like(volume)
+    return (volume - low) / (high - low)
+
+
+def _crop_pad_axis(size, target):
+    """(source start, source stop, target start) for centre-cropping or end-padding one axis."""
+    if size > target:
+        start = (size - target) // 2
+        return start, start + target, 0
+    return 0, size, 0
+
+
+def cinema_volume_labels(volume, run_model):
+    """Label map (x, y, z) for one phase volume of shape (x, y, z).
+
+    run_model(array of shape (192, 192, 16), float32 in 0..1) -> uint8 labels of the same shape.
+    """
+    volume = np.asarray(volume)
+    nx, ny, nz = volume.shape
+    size_x, size_y, size_z = CINEMA_INPUT_SIZE
+    x0, x1, px = _crop_pad_axis(nx, size_x)
+    y0, y1, py = _crop_pad_axis(ny, size_y)
+
+    labels = np.zeros(volume.shape, dtype=np.uint8)
+    filled = np.zeros(nz, dtype=bool)
+    starts = list(range(0, nz, size_z))
+    for start in starts:
+        if start + size_z > nz and nz > size_z:
+            start = nz - size_z  # last window ends on the last slice (overlaps the previous)
+        stop = min(start + size_z, nz)
+        window = cinema_scale(volume[x0:x1, y0:y1, start:stop])
+        padded = np.zeros(CINEMA_INPUT_SIZE, dtype=np.float32)
+        padded[px:px + window.shape[0], py:py + window.shape[1], :window.shape[2]] = window
+        predicted = np.asarray(run_model(padded))
+        if predicted.shape != CINEMA_INPUT_SIZE:
+            raise ValueError(f"CineMA returned shape {predicted.shape}, expected {CINEMA_INPUT_SIZE}")
+        part = predicted[px:px + window.shape[0], py:py + window.shape[1], :window.shape[2]]
+        for k in range(stop - start):
+            if not filled[start + k]:
+                labels[x0:x1, y0:y1, start + k] = part[..., k]
+                filled[start + k] = True
+    return labels
+
+
+def cinema_lv_masks(prediction, keep_largest=True):
+    """CineMA label map -> (outer, inner, labels) in the same convention as the FCN path.
+
+    outer = LV myocardium + LV cavity, inner = LV cavity; the RV label is dropped. With
+    keep_largest only the biggest connected LV region of the volume is kept."""
+    prediction = np.asarray(prediction)
+    outer = np.isin(prediction, (CINEMA_MYOCARDIUM, CINEMA_CAVITY))
+    if keep_largest and outer.any():
+        regions, count = label_regions(outer)
+        if count > 1:
+            sizes = np.bincount(regions.ravel())[1:]
+            outer = regions == (1 + int(np.argmax(sizes)))
+    inner = (prediction == CINEMA_CAVITY) & outer
+    myocardium = outer & ~inner
+    labels = myocardium.astype(np.uint8) + 2 * inner.astype(np.uint8)
+    return outer.astype(np.uint8), inner.astype(np.uint8), labels
+
+
+class CineMAPredictor:
+    """The only place that touches PyTorch: one (192, 192, 16) volume in, label map out."""
+
+    def __init__(self, torch_module, model, device, dtype):
+        self.torch = torch_module
+        self.model = model
+        self.device = device
+        self.dtype = dtype
+
+    def __call__(self, volume):
+        torch = self.torch
+        tensor = torch.from_numpy(np.ascontiguousarray(volume, dtype=np.float32))[None, None]
+        tensor = tensor.to(device=self.device, dtype=torch.float32)
+        with torch.no_grad(), torch.autocast("cuda", dtype=self.dtype,
+                                             enabled=torch.cuda.is_available()):
+            logits = self.model({CINEMA_VIEW: tensor})[CINEMA_VIEW]  # (1, 4, x, y, z)
+        return torch.argmax(logits, dim=1)[0].to(torch.uint8).cpu().numpy()
+
+
+def load_cinema_predictor(ctl, dataset, seed):
+    """Download (first run only; cached afterwards) and load a fine-tuned CineMA SAX model."""
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError("PyTorch is required for CineMA (pip install torch).") from exc
+    try:
+        from cinema import ConvUNetR
+    except ImportError as exc:
+        raise ImportError(
+            f"The 'cinema' package could not be imported ({exc}). Install it with:\n"
+            "  python -m pip install git+https://github.com/mathpluscode/CineMA\n"
+            "(its dependencies, e.g. MONAI and safetensors, are listed in the repository)."
+        ) from exc
+
+    folder = f"finetuned/segmentation/{dataset}_{CINEMA_VIEW}"
+    ctl.log(f"Loading CineMA ({dataset}, seed {seed}) from {CINEMA_REPO} "
+            "- the first run downloads the weights from Hugging Face (internet needed)...")
+    try:
+        model = ConvUNetR.from_finetuned(
+            repo_id=CINEMA_REPO,
+            model_filename=f"{folder}/{dataset}_{CINEMA_VIEW}_{seed}.safetensors",
+            config_filename=f"{folder}/config.yaml",
+        )
+    except Exception as exc:  # noqa: BLE001 - network, cache and version problems all land here
+        raise RuntimeError(
+            f"CineMA weights could not be loaded: {exc}\n"
+            "Check the internet connection (first run), or that the 'cinema' package is a "
+            "recent version.") from exc
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float32
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        dtype = torch.bfloat16
+    model.eval()
+    model.to(device)
+    ctl.log(f"CineMA ready on {device} ({str(dtype).replace('torch.', '')}).")
+    return CineMAPredictor(torch, model, device, dtype)
+
+
+def slice_order(records):
+    """Slice order used both for the network input and when saving the grid."""
+    return sorted(records, key=lambda r: (r["slice_coordinate"] is None,
+                                          r["slice_coordinate"] if r["slice_coordinate"] is not None
+                                          else 0.0, r["path"].name))
+
+
+def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest):
+    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] for every phase with CineMA."""
+    total = len(phase_groups)
+    ctl.log(f"Segmenting {total} phases with CineMA (orientation: {ORIENTATIONS[orientation]}"
+            f"{', slices reversed' if reverse_slices else ''})...")
+    warned = False
+    for number, (phase_index, records) in enumerate(sorted(phase_groups.items())):
+        ctl.check()
+        ordered = slice_order(records)
+        if reverse_slices:
+            ordered = ordered[::-1]
+        images = [read_dicom_image(r["path"])[..., 0] for r in ordered]
+        shapes = {a.shape for a in images}
+        if len(shapes) != 1:
+            raise ValueError(f"Phase {phase_index}: inconsistent image dimensions: {shapes}")
+        rows, cols = images[0].shape
+        if (rows > CINEMA_INPUT_SIZE[1] or cols > CINEMA_INPUT_SIZE[0]) and not warned:
+            ctl.log(f"NOTE: images are {rows}x{cols} px; CineMA takes 192x192, so the centre of "
+                    "each image is cropped. Check on the Compare tab that the whole LV is inside.")
+            warned = True
+        volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
+        prediction = cinema_volume_labels(volume, predictor)
+        slice_labels = [apply_orientation(prediction[..., k].T, orientation, inverse=True)
+                        for k in range(len(ordered))]
+        for record, image, mask in zip(ordered, images, slice_labels):
+            if mask.shape != image.shape:
+                raise ValueError(f"Prediction {mask.shape} does not match image {image.shape}: "
+                                 f"{record['path']}")
+        stack = np.stack(slice_labels, axis=-1)  # (rows, cols, z), still in network label numbers
+        outer, inner, labels = cinema_lv_masks(stack, keep_largest)
+        for k, record in enumerate(ordered):
+            record["outer_mask"] = outer[..., k]
+            record["inner_mask"] = inner[..., k]
+            record["labels"] = labels[..., k]
+        ctl.progress(number + 1, total)
+
+
+# ============================================================
+# SEGMENT AND SAVE ONE 3D GRID PER PHASE
+# ============================================================
+
+def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_weights,
+                       gpu, crop_size, batch_size, require_sax, export_csv,
+                       cinema_dataset="mnms", cinema_seed=0, orientation=0,
+                       reverse_slices=False, keep_largest=True):
+    """Segment every SAX image with the chosen model, then write one 3D labelled grid per phase."""
+    source_dir, grid_dir = Path(source_dir), Path(grid_dir)
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Input directory not found: {source_dir}")
+    if model not in MODEL_KEYS:
+        raise ValueError(f"Unknown model: {model!r}")
+
+    # --- load the framework and model first, so a missing package or weights fails early ---
+    if model == MODEL_FCN:
+        for weights in (outer_weights, inner_weights):
+            if not Path(weights).is_file():
+                raise FileNotFoundError(f"Model weights not found: {weights}")
+        select_gpu(ctl, gpu, "tensorflow")
+        try:
+            fcn_model = get_fcn_model_builder()
+        except ImportError as exc:
+            raise ImportError(
+                f"TensorFlow/Keras could not be imported ({exc}). "
+                "Install it (pip install tensorflow) to run the FCN."
+            ) from exc
+        model_name = MODEL_LABELS[model]
+    else:
+        if cinema_dataset not in dict(CINEMA_DATASETS) or int(cinema_seed) not in CINEMA_SEEDS:
+            raise ValueError(f"Unknown CineMA model: {cinema_dataset!r}, seed {cinema_seed!r}")
+        select_gpu(ctl, gpu, "torch")
+        predictor = load_cinema_predictor(ctl, cinema_dataset, int(cinema_seed))
+        model_name = f"CineMA SAX ({dict(CINEMA_DATASETS)[cinema_dataset]}, seed {int(cinema_seed)})"
+
+    series = load_short_axis_series(ctl, source_dir, require_sax)
+    all_records = [r for records in series.values() for r in records]
+
     # --- one 3D grid per phase: align by TriggerTime rank within each series ---
     phase_groups = defaultdict(list)
     by_series = defaultdict(list)
@@ -698,6 +979,13 @@ def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
         for phase_index, record in enumerate(images_in_series):
             phase_groups[phase_index].append(record)
 
+    if model == MODEL_FCN:
+        predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
+                          crop_size, batch_size)
+    else:
+        predict_cinema_masks(ctl, phase_groups, predictor, int(orientation),
+                             bool(reverse_slices), bool(keep_largest))
+
     grid_dir.mkdir(parents=True, exist_ok=True)
     failed_phases = []
     for phase_index, phase_records in sorted(phase_groups.items()):
@@ -706,7 +994,8 @@ def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
             ctl.log(f"WARNING Phase {phase_index:02d}: {len(phase_records)} images "
                     f"for {len(by_series)} series.")
         try:
-            save_phase_grid(ctl, grid_dir, phase_index, phase_records, export_csv)
+            save_phase_grid(ctl, grid_dir, phase_index, phase_records, export_csv,
+                            model_name=model_name)
         except Exception as exc:  # noqa: BLE001
             failed_phases.append(phase_index)
             ctl.log(f"ERROR Phase {phase_index:02d} not saved: {exc}")
@@ -717,6 +1006,7 @@ def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
         ctl.log("\nNOTE: displacement files from an earlier run exist. They were computed on the "
                 "previous segmentation - re-run step 4 (Displacement).")
     ctl.log("\nSegmentation finished." + (f" Failed phases: {failed_phases}" if failed_phases else ""))
+    ctl.log(f"Model: {model_name}")
     ctl.log(f"3D phase grids saved under: {grid_dir}")
     return {"phases": len(phase_groups) - len(failed_phases)}
 
@@ -727,13 +1017,38 @@ def segment_short_axis(ctl, source_dir, grid_dir, outer_weights, inner_weights,
 
 
 class SegmentTab(TaskTab):
+    FCN_NOTE = ("Built-in FCN: separate outer- and inner-contour networks on a centre crop. "
+                "Needs TensorFlow/Keras and the two .h5 weights files from the Setup tab.")
+    CINEMA_NOTE = ("CineMA: 3D foundation model (192 x 192 px, up to 16 slices per window) that "
+                   "segments LV myocardium, LV cavity and RV for each phase (the RV is ignored "
+                   "here). Needs PyTorch and the 'cinema' package (pip install "
+                   "git+https://github.com/mathpluscode/CineMA); the weights download from "
+                   "Hugging Face on the first run. Open the Compare tab afterwards to check the "
+                   "outlines sit on the heart; if they look rotated or mirrored, change the "
+                   "image orientation or reverse the slice order below and run again.")
+
     def __init__(self, ctx):
         super().__init__(
-            ctx, "2  Segment with the FCN",
-            "Runs the outer- and inner-contour FCN models on every short-axis cine image, labels "
-            "0 = background, 1 = myocardium, 2 = LV cavity, and writes one 3D grid per cardiac "
-            "phase to <LV 3D grid folder>/Phase_XX/lv_3d_grid.npz. Needs TensorFlow/Keras and the "
-            "two weights files from the Setup tab.")
+            ctx, "2  Segment",
+            "Labels every short-axis cine image (0 = background, 1 = myocardium, 2 = LV cavity) "
+            "and writes one 3D grid per cardiac phase to "
+            "<result folder>/Phase_XX/lv_3d_grid.npz. To compare two models, run one into "
+            "Result A and the other into Result B (both folders are set on the Setup tab); the "
+            "Compare and 3D Viewer tabs then show them together.")
+        self.model_combo = QComboBox()
+        self.model_combo.addItems([MODEL_LABELS[key] for key in MODEL_KEYS])
+        self.model_combo.setCurrentIndex(MODEL_KEYS.index(MODEL_CINEMA))
+        self.model_combo.currentIndexChanged.connect(self._model_changed)
+        self.form.addRow("Segmentation model", self.model_combo)
+        self.model_note = QLabel()
+        self.model_note.setWordWrap(True)
+        self.form.addRow(self.model_note)
+        self.result_combo = QComboBox()
+        for key in RESULT_KEYS:
+            self.result_combo.addItem(RESULT_LABELS[key], key)
+        self.result_combo.setToolTip("Folder this run writes to. An existing result there is overwritten.")
+        self.form.addRow("Save result to", self.result_combo)
+
         self.source_combo = QComboBox()
         self.source_combo.addItems(["Raw DICOM folder", "Re-organised SAX folder"])
         self.form.addRow("Read images from", self.source_combo)
@@ -743,27 +1058,80 @@ class SegmentTab(TaskTab):
         self.csv_check = QCheckBox("Also export voxel coordinates to CSV (large files)")
         self.csv_check.setChecked(True)
         self.form.addRow(self.csv_check)
-        self.crop_spin = QSpinBox()
-        self.crop_spin.setRange(64, 512)
-        self.crop_spin.setValue(200)
-        self.form.addRow("Centre-crop size (px)", self.crop_spin)
-        self.batch_spin = QSpinBox()
+
+        self.batch_spin = QSpinBox()  # FCN only
         self.batch_spin.setRange(1, 256)
         self.batch_spin.setValue(32)
-        self.form.addRow("Batch size", self.batch_spin)
+        self.form.addRow("FCN batch size", self.batch_spin)
+        self.crop_spin = QSpinBox()  # FCN only
+        self.crop_spin.setRange(64, 512)
+        self.crop_spin.setValue(200)
+        self.form.addRow("FCN centre-crop size (px)", self.crop_spin)
+
+        self.dataset_combo = QComboBox()  # CineMA only
+        for key, label in CINEMA_DATASETS:
+            self.dataset_combo.addItem(label, key)
+        self.dataset_combo.setCurrentIndex(1)
+        self.dataset_combo.setToolTip("Dataset the CineMA segmentation head was fine-tuned on.")
+        self.form.addRow("CineMA trained on", self.dataset_combo)
+        self.seed_combo = QComboBox()
+        for seed in CINEMA_SEEDS:
+            self.seed_combo.addItem(f"Seed {seed}", seed)
+        self.seed_combo.setToolTip("Three independently trained copies exist for each dataset.")
+        self.form.addRow("CineMA model copy", self.seed_combo)
+        self.orient_combo = QComboBox()  # CineMA only
+        self.orient_combo.addItems(list(ORIENTATIONS))
+        self.orient_combo.setToolTip(
+            "The network may expect a different image orientation than the DICOM array. "
+            "The image is transformed for the network and the result transformed back.")
+        self.form.addRow("CineMA image orientation", self.orient_combo)
+        self.reverse_check = QCheckBox("CineMA: feed the slices in reverse order (apex first)")
+        self.form.addRow(self.reverse_check)
+        self.keep_check = QCheckBox("CineMA: keep only the largest connected LV region")
+        self.keep_check.setChecked(True)
+        self.form.addRow(self.keep_check)
+        self._model_changed()
+
+    def _model_changed(self, *_):
+        is_fcn = MODEL_KEYS[self.model_combo.currentIndex()] == MODEL_FCN
+        for widget in (self.crop_spin, self.batch_spin):
+            widget.setEnabled(is_fcn)
+        for widget in (self.dataset_combo, self.seed_combo, self.orient_combo,
+                       self.reverse_check, self.keep_check):
+            widget.setEnabled(not is_fcn)
+        self.model_note.setText(self.FCN_NOTE if is_fcn else self.CINEMA_NOTE)
 
     def make_job(self):
         ctx = self.ctx
+        model = MODEL_KEYS[self.model_combo.currentIndex()]
         source = Path(ctx.raw_dir) if self.source_combo.currentIndex() == 0 \
             else Path(ctx.reorg_dir) / "SAX"
         if not source.is_dir():
             raise ValueError(f"Image folder not found:\n{source}")
-        for label, p in (("Outer weights", ctx.outer_weights), ("Inner weights", ctx.inner_weights)):
-            if not Path(p).is_file():
-                raise ValueError(f"{label} file not found:\n{p}\n\nSet it on the Setup tab.")
-        args = (source, ctx.grid_dir, ctx.outer_weights, ctx.inner_weights,
+        if model == MODEL_FCN:
+            for label, path in (("Outer weights", ctx.outer_weights),
+                                ("Inner weights", ctx.inner_weights)):
+                if not Path(path).is_file():
+                    raise ValueError(f"{label} file not found:\n{path}\n\nSet it on the Setup tab.")
+
+        target = ctx.result_dir(self.result_combo.currentData())
+        if not str(target).strip():
+            raise ValueError("The result folder is empty - set it on the Setup tab.")
+        existing = list_phases(target) if Path(target).is_dir() else []
+        if existing and QMessageBox.question(
+                self, APP_NAME,
+                f"{len(existing)} segmented phases already exist in:\n{target}\n\n"
+                "They will be overwritten, and any displacement files will be out of date.\n"
+                "To keep them, cancel and save to the other result (or change the folder on the "
+                "Setup tab).\n\nContinue?") != QMessageBox.Yes:
+            return None
+
+        args = (source, target, model, ctx.outer_weights, ctx.inner_weights,
                 ctx.gpu, self.crop_spin.value(), self.batch_spin.value(),
-                self.require_sax.isChecked(), self.csv_check.isChecked())
+                self.require_sax.isChecked(), self.csv_check.isChecked(),
+                self.dataset_combo.currentData(), self.seed_combo.currentData(),
+                self.orient_combo.currentIndex(), self.reverse_check.isChecked(),
+                self.keep_check.isChecked())
         return lambda ctl: segment_short_axis(ctl, *args)
 
     def after_success(self, result):

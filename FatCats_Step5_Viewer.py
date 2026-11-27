@@ -23,6 +23,8 @@ from scipy.ndimage import (
     map_coordinates,
 )
 
+from scipy.spatial import cKDTree
+
 from PyQt5.QtCore import QTimer, QUrl, Qt
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
@@ -46,10 +48,12 @@ from PyQt5.QtWidgets import (
 from FatCats_Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
+    RESULT_KEYS,
     calculate_voxel_spacing,
     detect_ed_phase,
     list_phases,
     load_phase,
+    shared_phases,
     stored_reference_phase,
 )
 
@@ -71,6 +75,28 @@ except Exception as _exc:  # noqa: BLE001
 
 
 DISPLACEMENT_CLIM_MM = (0.0, 15.0)  # fixed across phases for comparison
+
+
+DISTANCE_CLIM_MM = (0.0, 5.0)  # colour range for the distance between two results
+
+
+DISTANCE_KEY = "Distance between results (mm)"
+
+
+DISTANCE_SCALAR = "Distance_to_other_result_mm"
+
+
+# display modes: label and the results drawn
+MODE_SIDE_BY_SIDE, MODE_OVERLAID = 2, 3
+RESULT_MODES = (
+    ("Result A", ("A",)),
+    ("Result B", ("B",)),
+    ("A and B side by side", ("A", "B")),
+    ("A and B overlaid", ("A", "B")),
+)
+
+
+RESULT_COLOURS = {"A": "cornflowerblue", "B": "orange"}  # when both results are drawn
 
 
 DEFAULT_PHASE = 25
@@ -511,9 +537,10 @@ class ViewerTab(QWidget):
         self.ctx = ctx
         self.plotter = None
         self.phases = []
-        self.reference_phase = None
-        self.current_mesh = None
-        self.surface_actor = None
+        self.phases_by_result = {key: [] for key in RESULT_KEYS}
+        self.references = {}
+        self.current_meshes = {}
+        self.surface_actors = {}
         self.first_render = True
         self.playing = False
         self._initialised = False
@@ -559,13 +586,22 @@ class ViewerTab(QWidget):
             layout.addWidget(box)
             return box
 
+        layout.addWidget(QLabel("Segmentation result:"))
+        self.result_combo = QComboBox()
+        self.result_combo.addItems([label for label, _ in RESULT_MODES])
+        self.result_combo.setToolTip(
+            "Result A and B are set on the Setup tab and filled by step 2. The two-result modes "
+            "show both in one scene so the models can be compared directly.")
+        self.result_combo.currentIndexChanged.connect(self.result_mode_changed)
+        layout.addWidget(self.result_combo)
         self.surface_combo = combo(["Myocardium", "LV cavity", "Outer LV contour"],
                                    "Surface to display:")
         self.geometry_source_combo = combo(
             ["Actual selected phase", "ED reference", "Displacement-deformed ED"],
             "Geometry source:")
         self.colouring_combo = combo(
-            ["Uniform", *DISPLACEMENT_KEYS.keys(), *STRAIN_KEYS.keys()], "Surface colouring:")
+            ["Uniform", DISTANCE_KEY, *DISPLACEMENT_KEYS.keys(), *STRAIN_KEYS.keys()],
+            "Surface colouring:")
 
         layout.addWidget(QLabel("Deformation scale (deformed ED only):"))
         self.deformation_scale_spin = QDoubleSpinBox()
@@ -694,27 +730,56 @@ class ViewerTab(QWidget):
     def current_phase(self):
         return self.phases[self.phase_slider.value()]
 
-    def _phase(self, phase):
-        return cached(self.phase_cache, phase,
-                      lambda: load_phase(self.ctx.grid_dir, phase), 4)
+    def active_results(self):
+        """Result folders drawn for the chosen display mode."""
+        return RESULT_MODES[self.result_combo.currentIndex()][1]
 
-    def _displacement(self, phase, inverse):
-        return cached(self.disp_cache, (phase, inverse),
-                      lambda: self.load_displacement(phase, inverse), 3)
+    def _folder(self, result):
+        return self.ctx.result_dir(result)
 
-    def _strain_fields(self, phase):
+    def _reference(self, result):
+        """ED phase of one result (stored by step 4, else detected from the cavity volumes)."""
+        if result not in self.references:
+            phases = self.phases_by_result.get(result) or []
+            if not phases:
+                raise ValueError(f"Result {result} has no segmented phases.")
+            folder = self._folder(result)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                reference = stored_reference_phase(folder, phases)
+                if reference is None or reference not in phases:
+                    reference = detect_ed_phase(folder, phases)[0]
+            except Exception as error:  # noqa: BLE001
+                reference = phases[0]
+                QMessageBox.warning(self, APP_NAME,
+                                    f"Could not detect the ED phase of result {result}: {error}")
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.references[result] = reference
+        return self.references[result]
+
+    def _phase(self, result, phase):
+        return cached(self.phase_cache, (result, phase),
+                      lambda: load_phase(self._folder(result), phase), 6)
+
+    def _displacement(self, result, phase, inverse):
+        return cached(self.disp_cache, (result, phase, inverse),
+                      lambda: self.load_displacement(result, phase, inverse), 4)
+
+    def _strain_fields(self, result, phase):
         def compute():
-            forward = self._displacement(phase, False)
+            forward = self._displacement(result, phase, False)
             return calculate_anatomical_strain_fields(
-                forward, self._phase(self.reference_phase), displacement_sign=1.0)
-        return cached(self.strain_cache, phase, compute, 2)
+                forward, self._phase(result, self._reference(result)), displacement_sign=1.0)
+        return cached(self.strain_cache, (result, phase), compute, 3)
 
-    def load_displacement(self, phase_index, inverse=False):
-        """Forward (ED->phase) or inverse (phase->ED) displacement data."""
-        path = Path(self.ctx.grid_dir) / f"Phase_{phase_index:02d}" / DISPLACEMENT_FILENAME
+    def load_displacement(self, result, phase_index, inverse=False):
+        """Forward (ED->phase) or inverse (phase->ED) displacement data of one result."""
+        path = Path(self._folder(result)) / f"Phase_{phase_index:02d}" / DISPLACEMENT_FILENAME
         if not path.is_file():
             raise FileNotFoundError(
-                f"Displacement field not found: {path}\nRun step 4 (Displacement) first.")
+                f"Displacement field of result {result} not found: {path}\n"
+                "Run step 4 (Displacement) for that result first.")
 
         with np.load(path, allow_pickle=False) as data:
             stored_reference = int(data["reference_phase"]) if "reference_phase" in data else None
@@ -732,16 +797,51 @@ class ViewerTab(QWidget):
             direction = data[f"{prefix}direction"].astype(np.float64).reshape(3, 3)
             origin = data[f"{prefix}origin"].astype(np.float64)
 
-        if stored_reference is not None and stored_reference != self.reference_phase:
+        reference = self._reference(result)
+        if stored_reference is not None and stored_reference != reference:
             raise ValueError(
                 f"{path.name} was calculated relative to phase {stored_reference:02d}, but the "
-                f"viewer reference is {self.reference_phase:02d}. Re-run step 4.")
+                f"viewer reference of result {result} is {reference:02d}. Re-run step 4.")
         if field.ndim != 4 or field.shape[-1] != 3:
             raise ValueError(f"Expected displacement array (z,y,x,3), got {field.shape}")
         return {"field": field, "spacing": spacing, "direction": direction, "origin": origin}
 
+    def clear_surfaces(self):
+        if self.plotter is not None:
+            for actor in self.surface_actors.values():
+                self.plotter.remove_actor(actor, reset_camera=False, render=False)
+        self.surface_actors = {}
+        self.current_meshes = {}
+
+    def compute_phases(self, wanted=None):
+        """Phases shown for the chosen display mode; returns False when nothing can be drawn."""
+        results = self.active_results()
+        empty = [r for r in results if not self.phases_by_result.get(r)]
+        self.phases = [] if empty else shared_phases(
+            {r: self.phases_by_result[r] for r in results})
+        if not self.phases:
+            self.clear_surfaces()
+            self.phase_slider.setEnabled(False)
+            if empty:
+                text = (f"Result {', '.join(empty)} has no segmented phases. Run step 2 (Segment) "
+                        "and save to that result, or check the folders on the Setup tab.")
+            else:
+                text = "Result A and Result B have no phase in common."
+            self.info_label.setText(text)
+            self.plotter.render()
+            return False
+        self.phase_slider.setEnabled(True)
+        start = wanted if wanted in self.phases else (
+            DEFAULT_PHASE if DEFAULT_PHASE in self.phases else self.phases[0])
+        self.phase_slider.blockSignals(True)
+        self.phase_slider.setRange(0, len(self.phases) - 1)
+        self.phase_slider.setValue(self.phases.index(start))
+        self.phase_slider.blockSignals(False)
+        self.phase_label.setText(f"Phase {start:02d}")
+        return True
+
     def refresh(self):
-        """(Re)scan the LV 3D grid folder."""
+        """(Re)scan both result folders."""
         if self.plotter is None or not self._initialised:
             return
         self.play_timer.stop()
@@ -749,43 +849,23 @@ class ViewerTab(QWidget):
         self.play_button.setText("Play cardiac cycle")
         for cache in (self.phase_cache, self.disp_cache, self.strain_cache):
             cache.clear()
+        self.references = {}
 
         wanted = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
-        grid = self.ctx.grid_dir
-        self.phases = list_phases(grid) if Path(grid).is_dir() else []
-
-        if not self.phases:
-            if self.surface_actor is not None:
-                self.plotter.remove_actor(self.surface_actor, reset_camera=False, render=False)
-                self.surface_actor = None
-            self.current_mesh = None
-            self.phase_slider.setEnabled(False)
-            self.info_label.setText("No segmented phases found. Run step 2 (Segment), or check "
-                                    "the LV 3D grid folder on the Setup tab.")
-            self.plotter.render()
-            return
-
-        self.phase_slider.setEnabled(True)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            reference = stored_reference_phase(grid, self.phases)
-            if reference is None or reference not in self.phases:
-                reference = detect_ed_phase(grid, self.phases)[0]
-            self.reference_phase = reference
-        except Exception as error:  # noqa: BLE001
-            self.reference_phase = self.phases[0]
-            QMessageBox.warning(self, APP_NAME, f"Could not detect ED phase: {error}")
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        start = wanted if wanted in self.phases else (
-            DEFAULT_PHASE if DEFAULT_PHASE in self.phases else self.phases[0])
-        self.phase_slider.blockSignals(True)
-        self.phase_slider.setRange(0, len(self.phases) - 1)
-        self.phase_slider.setValue(self.phases.index(start))
-        self.phase_slider.blockSignals(False)
+        for result in RESULT_KEYS:
+            folder = Path(self._folder(result))
+            self.phases_by_result[result] = list_phases(folder) if folder.is_dir() else []
         self.first_render = True
-        self.render()
+        if self.compute_phases(wanted):
+            self.render()
+
+    def result_mode_changed(self, *_):
+        if self.plotter is None or not self._initialised:
+            return
+        current = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
+        self.first_render = True
+        if self.compute_phases(current):
+            self.render()
 
     # --------------------------------------------------------
     # RENDER
@@ -804,8 +884,95 @@ class ViewerTab(QWidget):
             return phase_data["inner"]
         return phase_data["outer"]
 
+    def _build_surface(self, result, phase, geometry_source, colouring):
+        """Mesh of one result for the selected phase, with displacement/strain scalars."""
+        reference = self._reference(result)
+        strain_mode = colouring in STRAIN_KEYS
+        geometry_phase = phase if geometry_source == "Actual selected phase" else reference
+        phase_data = self._phase(result, geometry_phase)
+        mesh, spacing = reconstruct_sdf_mesh(
+            mask=self.select_mask(phase_data),
+            x=phase_data["x"], y=phase_data["y"], z=phase_data["z"],
+            smoothing_mm=self.sdf_spin.value(),
+            mesh_iterations=self.iteration_spin.value(),
+            relaxation=self.relax_spin.value(),
+        )
+
+        # Displacement vectors on the geometry being displayed (only when something needs them).
+        vectors = None
+        inverse_vectors = None
+        if (colouring in DISPLACEMENT_KEYS or strain_mode
+                or geometry_source == "Displacement-deformed ED"):
+            if geometry_source == "Actual selected phase":
+                inverse_data = self._displacement(result, phase, True)
+                inverse_vectors, _ = sample_displacement_on_mesh(mesh, inverse_data)
+                vectors = -inverse_vectors  # ED -> phase on the phase mesh
+            else:
+                forward_data = self._displacement(result, phase, False)
+                vectors, _ = sample_displacement_on_mesh(mesh, forward_data)
+
+        scalar_name = None
+        if strain_mode:
+            # Lagrangian strain lives on the ED grid; map phase-mesh vertices
+            # back to ED material coordinates when needed.
+            strain_fields = self._strain_fields(result, phase)
+            forward_data = self._displacement(result, phase, False)
+            scalar_name = STRAIN_KEYS[colouring]
+            ed_points = (mesh.points + inverse_vectors
+                         if geometry_source == "Actual selected phase" else mesh.points)
+            mesh[scalar_name] = sample_scalar_field_at_points(
+                ed_points, strain_fields[scalar_name], forward_data)
+        elif colouring in DISPLACEMENT_KEYS:
+            magnitude = np.linalg.norm(vectors, axis=1).astype(np.float32)
+            mesh["Displacement_Magnitude_mm"] = magnitude
+            mesh["Displacement_X_mm"] = vectors[:, 0]
+            mesh["Displacement_Y_mm"] = vectors[:, 1]
+            mesh["Displacement_Z_mm"] = vectors[:, 2]
+            scalar_name = DISPLACEMENT_KEYS[colouring]
+
+        # Deform only after scalar interpolation so strain is sampled at ED vertices.
+        if geometry_source == "Displacement-deformed ED":
+            scale = float(self.deformation_scale_spin.value())
+            mesh.points = np.asarray(mesh.points).copy() + scale * vectors
+
+        return {"mesh": mesh, "spacing": spacing, "scalar": scalar_name,
+                "geometry_phase": geometry_phase, "reference": reference}
+
+    @staticmethod
+    def colour_settings(colouring, scalar_name):
+        if colouring == DISTANCE_KEY:
+            return DISTANCE_CLIM_MM, "turbo", "Distance to the other result (mm)"
+        if colouring in STRAIN_KEYS:
+            clim = (-50.0, 50.0) if colouring == "Volumetric strain" else (-30.0, 30.0)
+            return clim, "coolwarm", f"{colouring} (%)"
+        if scalar_name == "Displacement_Magnitude_mm":
+            return DISPLACEMENT_CLIM_MM, "turbo", "ED-to-phase displacement (mm)"
+        limit = float(DISPLACEMENT_CLIM_MM[1])
+        return (-limit, limit), "coolwarm", f"ED-to-phase {colouring} (mm)"
+
+    def _add_surface(self, result, surface, results, mode, selected_surface, colouring, show_bar):
+        mesh, scalar = surface["mesh"], surface["scalar"]
+        both = len(results) == 2
+        name = f"lv_surface_{result}"
+        if both and mode == MODE_OVERLAID and result == "B":
+            # B as a wire frame over the translucent A surface
+            return self.plotter.add_mesh(mesh, color=RESULT_COLOURS["B"], style="wireframe",
+                                         line_width=1.5, name=name)
+        opacity = 0.4 if (both and mode == MODE_OVERLAID) else 1.0
+        look = dict(smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
+                    specular=0.4, specular_power=30, name=name)
+        if scalar is None:
+            colour = RESULT_COLOURS[result] if both else {
+                "Myocardium": "salmon", "LV cavity": "mediumseagreen",
+                "Outer LV contour": "cornflowerblue"}.get(selected_surface, "salmon")
+            return self.plotter.add_mesh(mesh, color=colour, opacity=opacity, **look)
+        clim, cmap, title = self.colour_settings(colouring, scalar)
+        return self.plotter.add_mesh(
+            mesh, scalars=scalar, cmap=cmap, clim=clim, show_scalar_bar=show_bar,
+            scalar_bar_args={"title": title, "vertical": True}, opacity=opacity, **look)
+
     def render(self, silent=False):
-        """Build and display the mesh. Returns True on success."""
+        """Build and display the mesh(es). Returns True on success."""
         if self.plotter is None or not self.phases:
             return False
         self.render_timer.stop()
@@ -816,113 +983,83 @@ class ViewerTab(QWidget):
 
         try:
             phase = self.current_phase
-            reference = self.reference_phase
+            results = self.active_results()
+            mode = self.result_combo.currentIndex()
             geometry_source = self.geometry_source_combo.currentText()
             colouring = self.colouring_combo.currentText()
             selected_surface = self.surface_combo.currentText()
-            strain_mode = colouring in STRAIN_KEYS
+            if colouring == DISTANCE_KEY and len(results) < 2:
+                raise ValueError("Colouring by the distance between results needs both results: "
+                                 "choose 'A and B side by side' or 'A and B overlaid'.")
 
-            geometry_phase = phase if geometry_source == "Actual selected phase" else reference
-            phase_data = self._phase(geometry_phase)
-            mesh, spacing = reconstruct_sdf_mesh(
-                mask=self.select_mask(phase_data),
-                x=phase_data["x"], y=phase_data["y"], z=phase_data["z"],
-                smoothing_mm=self.sdf_spin.value(),
-                mesh_iterations=self.iteration_spin.value(),
-                relaxation=self.relax_spin.value(),
-            )
+            surfaces = {result: self._build_surface(result, phase, geometry_source, colouring)
+                        for result in results}
 
-            # Displacement vectors on the geometry being displayed.
-            vectors = None
-            inverse_vectors = None
-            if colouring != "Uniform" or geometry_source == "Displacement-deformed ED":
-                if geometry_source == "Actual selected phase":
-                    inverse_data = self._displacement(phase, True)
-                    inverse_vectors, _ = sample_displacement_on_mesh(mesh, inverse_data)
-                    vectors = -inverse_vectors  # ED -> phase on the phase mesh
-                else:
-                    forward_data = self._displacement(phase, False)
-                    vectors, _ = sample_displacement_on_mesh(mesh, forward_data)
+            # Surface distance between the two results (vertex to nearest vertex of the other).
+            distance_text = ""
+            if len(results) == 2:
+                mesh_a, mesh_b = surfaces["A"]["mesh"], surfaces["B"]["mesh"]
+                d_ab = cKDTree(np.asarray(mesh_b.points)).query(np.asarray(mesh_a.points))[0]
+                d_ba = cKDTree(np.asarray(mesh_a.points)).query(np.asarray(mesh_b.points))[0]
+                both_distances = np.concatenate([d_ab, d_ba])
+                distance_text = (f"\nSurface distance A<->B: mean {both_distances.mean():.2f} mm, "
+                                 f"95th percentile {np.percentile(both_distances, 95):.2f} mm, "
+                                 f"max {both_distances.max():.2f} mm")
+                if colouring == DISTANCE_KEY:
+                    mesh_a[DISTANCE_SCALAR] = d_ab.astype(np.float32)
+                    mesh_b[DISTANCE_SCALAR] = d_ba.astype(np.float32)
+                    surfaces["A"]["scalar"] = surfaces["B"]["scalar"] = DISTANCE_SCALAR
 
-            scalar_name = None
-            if colouring != "Uniform":
-                if strain_mode:
-                    # Lagrangian strain lives on the ED grid; map phase-mesh vertices
-                    # back to ED material coordinates when needed.
-                    strain_fields = self._strain_fields(phase)
-                    forward_data = self._displacement(phase, False)
-                    scalar_name = STRAIN_KEYS[colouring]
-                    ed_points = (mesh.points + inverse_vectors
-                                 if geometry_source == "Actual selected phase" else mesh.points)
-                    mesh[scalar_name] = sample_scalar_field_at_points(
-                        ed_points, strain_fields[scalar_name], forward_data)
-                else:
-                    magnitude = np.linalg.norm(vectors, axis=1).astype(np.float32)
-                    mesh["Displacement_Magnitude_mm"] = magnitude
-                    mesh["Displacement_X_mm"] = vectors[:, 0]
-                    mesh["Displacement_Y_mm"] = vectors[:, 1]
-                    mesh["Displacement_Z_mm"] = vectors[:, 2]
-                    scalar_name = DISPLACEMENT_KEYS[colouring]
+            self.clear_surfaces()
+            self.current_meshes = {r: s["mesh"].copy() for r, s in surfaces.items()}  # true position
 
-            # Deform only after scalar interpolation so strain is sampled at ED vertices.
-            if geometry_source == "Displacement-deformed ED":
-                scale = float(self.deformation_scale_spin.value())
-                mesh.points = np.asarray(mesh.points).copy() + scale * vectors
+            if len(results) == 2 and mode == MODE_SIDE_BY_SIDE:
+                # One fixed offset for every phase, taken from the image grid (which does not
+                # change with the cardiac phase), so B only moves when its segmentation does.
+                grid_x = self._phase("A", surfaces["A"]["geometry_phase"])["x"]
+                shift = 0.4 * float(np.max(grid_x) - np.min(grid_x)) + 5.0
+                surfaces["B"]["mesh"].points = (np.asarray(surfaces["B"]["mesh"].points).copy()
+                                                + np.array([shift, 0.0, 0.0]))
 
-            self.current_mesh = mesh
-
-            if self.surface_actor is not None:
-                self.plotter.remove_actor(self.surface_actor, reset_camera=False, render=False)
-
-            if scalar_name is None:
-                colour = {"Myocardium": "salmon", "LV cavity": "mediumseagreen",
-                          "Outer LV contour": "cornflowerblue"}.get(selected_surface, "salmon")
-                self.surface_actor = self.plotter.add_mesh(
-                    mesh, color=colour, opacity=1.0, smooth_shading=True, show_edges=False,
-                    ambient=0.25, diffuse=0.75, specular=0.4, specular_power=30,
-                    name="lv_surface")
-            else:
-                if strain_mode:
-                    clim = (-50.0, 50.0) if colouring == "Volumetric strain" else (-30.0, 30.0)
-                    cmap = "coolwarm"
-                    title = f"{colouring} (%)"
-                elif scalar_name == "Displacement_Magnitude_mm":
-                    clim, cmap = DISPLACEMENT_CLIM_MM, "turbo"
-                    title = "ED-to-phase displacement (mm)"
-                else:
-                    limit = float(DISPLACEMENT_CLIM_MM[1])
-                    clim, cmap = (-limit, limit), "coolwarm"
-                    title = f"ED-to-phase {colouring} (mm)"
-                self.surface_actor = self.plotter.add_mesh(
-                    mesh, scalars=scalar_name, cmap=cmap, clim=clim, show_scalar_bar=True,
-                    scalar_bar_args={"title": title, "vertical": True},
-                    opacity=1.0, smooth_shading=True, show_edges=False,
-                    name="lv_surface_with_displacement")
+            for index, result in enumerate(results):
+                self.surface_actors[result] = self._add_surface(
+                    result, surfaces[result], results, mode, selected_surface, colouring,
+                    show_bar=(index == 0))
 
             if self.first_render:
                 self.plotter.reset_camera()
                 self.first_render = False
             self.plotter.render()
 
-            self.phase_label.setText(f"Phase {phase:02d}  |  ED reference: {reference:02d}")
+            references = ", ".join(f"{r} {surfaces[r]['reference']:02d}" for r in results)
+            self.phase_label.setText(f"Phase {phase:02d}  |  ED reference: {references}")
             anatomical = colouring in {"Radial strain", "Circumferential strain",
                                        "Longitudinal strain"}
-            self.info_label.setText(
-                f"Selected phase: {phase:02d}\n"
-                f"ED reference: {reference:02d}\n"
-                f"Geometry source: {geometry_source}\n"
-                f"Geometry phase: {geometry_phase:02d}\n"
-                f"Surface: {selected_surface}\n"
-                f"Colouring: {colouring}\n"
-                + ("Strain measure: Green-Lagrange; anatomical components use ED LV centreline\n"
-                   if strain_mode and anatomical else
-                   ("Strain measure: Green-Lagrange; components use patient axes\n"
-                    if strain_mode else ""))
-                + f"Points: {mesh.n_points:,}\n"
-                f"Triangles: {mesh.n_cells:,}\n"
-                f"Voxel spacing (mm): {tuple(round(v, 3) for v in spacing)}"
-                + (f"\nDeformation scale: {self.deformation_scale_spin.value():.2f}x"
-                   if geometry_source == "Displacement-deformed ED" else ""))
+            strain_mode = colouring in STRAIN_KEYS
+            lines = [f"Selected phase: {phase:02d}",
+                     f"ED reference: {references}",
+                     f"Display: {RESULT_MODES[mode][0]}",
+                     f"Geometry source: {geometry_source}",
+                     f"Surface: {selected_surface}",
+                     f"Colouring: {colouring}"]
+            if strain_mode:
+                lines.append("Strain measure: Green-Lagrange; " + (
+                    "anatomical components use ED LV centreline" if anatomical
+                    else "components use patient axes"))
+            for result in results:
+                surface = surfaces[result]
+                lines.append(f"Result {result}: {surface['mesh'].n_points:,} points, "
+                             f"{surface['mesh'].n_cells:,} triangles, geometry phase "
+                             f"{surface['geometry_phase']:02d}, voxel spacing (mm) "
+                             f"{tuple(round(v, 3) for v in surface['spacing'])}")
+            if len(results) == 2:
+                lines.append({MODE_SIDE_BY_SIDE: "Result B is shifted sideways for display "
+                                                 "(axes labels belong to Result A).",
+                              MODE_OVERLAID: "Result A: translucent blue surface, "
+                                             "Result B: orange wire frame."}.get(mode, ""))
+            if geometry_source == "Displacement-deformed ED":
+                lines.append(f"Deformation scale: {self.deformation_scale_spin.value():.2f}x")
+            self.info_label.setText("\n".join(line for line in lines if line) + distance_text)
             success = True
 
         except Exception as error:  # noqa: BLE001
@@ -935,7 +1072,7 @@ class ViewerTab(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
             self.update_button.setEnabled(True)
-            self.export_button.setEnabled(self.current_mesh is not None)
+            self.export_button.setEnabled(bool(self.current_meshes))
         return success
 
     # --------------------------------------------------------
@@ -943,16 +1080,20 @@ class ViewerTab(QWidget):
     # --------------------------------------------------------
 
     def export_mesh(self):
-        if self.current_mesh is None:
+        if not self.current_meshes:
             QMessageBox.warning(self, "Export", "No reconstructed mesh available.")
             return
-        mesh_dir = Path(self.ctx.grid_dir) / "SDF_Meshes"
-        mesh_dir.mkdir(parents=True, exist_ok=True)
         tag = lambda box: box.currentText().lower().replace(" ", "_").replace("-", "_")  # noqa: E731
-        output_file = mesh_dir / (f"Phase_{self.current_phase:02d}_{tag(self.surface_combo)}_"
-                                  f"{tag(self.geometry_source_combo)}_{tag(self.colouring_combo)}_SDF.vtp")
-        self.current_mesh.save(str(output_file))
-        QMessageBox.information(self, "Export completed", f"Mesh saved to:\n{output_file}")
+        saved = []
+        for result, mesh in self.current_meshes.items():
+            mesh_dir = Path(self._folder(result)) / "SDF_Meshes"
+            mesh_dir.mkdir(parents=True, exist_ok=True)
+            output_file = mesh_dir / (f"Phase_{self.current_phase:02d}_Result_{result}_"
+                                      f"{tag(self.surface_combo)}_{tag(self.geometry_source_combo)}_"
+                                      f"{tag(self.colouring_combo)}_SDF.vtp")
+            mesh.save(str(output_file))
+            saved.append(str(output_file))
+        QMessageBox.information(self, "Export completed", "Mesh saved to:\n" + "\n".join(saved))
 
     def toggle_playback(self):
         if self.playing:

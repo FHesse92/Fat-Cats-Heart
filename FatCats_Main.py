@@ -21,7 +21,9 @@ Install (Python 3.9+):
     pip install SimpleITK imageio imageio-ffmpeg opencv-python
     (plus TensorFlow/Keras - only needed for step 2)
 
-Step 2 contains its own FCN model and helpers; it only needs TensorFlow installed.
+Step 2 contains its own FCN model and helpers (needs TensorFlow). Alternatively it can use
+CineMA (needs PyTorch and: pip install git+https://github.com/mathpluscode/CineMA ; the weights
+download from Hugging Face on first use).
 """
 
 import base64
@@ -63,6 +65,7 @@ DEFAULTS = {
     "raw_dir": _BASE + r"\Data\PreProcessed_Data",
     "reorg_dir": _BASE + r"\Data\PostProcessed_ByAxis_ByPhase_Data",
     "grid_dir": _BASE + r"\Data\LV_3D_Grid",
+    "grid_dir_b": _BASE + r"\Data\LV_3D_Grid_B",
     "outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_o.h5",
     "inner_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_i.h5",
     "gpu": "",
@@ -73,6 +76,12 @@ NPZ_FILENAME = "lv_3d_grid.npz"
 
 
 DISPLACEMENT_FILENAME = "lv_displacement.npz"
+
+
+RESULT_KEYS = ("A", "B")  # two segmentation results that can be compared side by side
+
+
+RESULT_LABELS = {"A": "Result A (main folder)", "B": "Result B (comparison folder)"}
 
 
 # ============================================================
@@ -98,6 +107,12 @@ class Context(QObject):
     @property
     def grid_path(self):
         return Path(self.grid_dir)
+
+    def result_dir(self, key):
+        """Folder of result 'A' (main) or 'B' (second segmentation, for comparison)."""
+        if key not in RESULT_KEYS:
+            raise ValueError(f"Unknown result: {key!r}")
+        return self.grid_dir if key == "A" else self.grid_dir_b
 
 
 class Cancelled(Exception):
@@ -230,6 +245,14 @@ def list_phases(grid_dir):
     return sorted(phases)
 
 
+def shared_phases(phases_by_result):
+    """Phases to show for several results: the ones every non-empty result has."""
+    available = [set(p) for p in phases_by_result.values() if p]
+    if not available:
+        return []
+    return sorted(set.intersection(*available))
+
+
 def load_phase(grid_dir, phase_index):
     npz_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / NPZ_FILENAME
     if not npz_file.is_file():
@@ -250,6 +273,7 @@ def load_phase(grid_dir, phase_index):
         trigger = data["trigger_times_ms"].copy() if "trigger_times_ms" in data else None
         slice_pos = data["slice_positions_mm"].copy() if "slice_positions_mm" in data else None
         sources = [str(s) for s in data["source_files"]] if "source_files" in data else []
+        model = str(data["segmentation_model"]) if "segmentation_model" in data else ""
 
     if not (labels.shape == outer.shape == inner.shape == x.shape == y.shape == z.shape):
         raise ValueError("NPZ arrays have incompatible dimensions.")
@@ -263,6 +287,7 @@ def load_phase(grid_dir, phase_index):
         "trigger_times": trigger,
         "slice_positions": slice_pos,
         "source_files": sources,
+        "model": model,
     }
 
 
@@ -343,7 +368,8 @@ class SetupTab(QWidget):
     FIELDS = (
         ("raw_dir", "Raw CMRI DICOM folder", True),
         ("reorg_dir", "Re-organised output folder", True),
-        ("grid_dir", "LV 3D grid folder (segmentation + displacement)", True),
+        ("grid_dir", "Result A folder: LV 3D grid (segmentation + displacement)", True),
+        ("grid_dir_b", "Result B folder: second segmentation, for comparison (optional)", True),
         ("outer_weights", "Outer-contour weights (.h5)", False),
         ("inner_weights", "Inner-contour weights (.h5)", False),
     )
@@ -388,7 +414,7 @@ class SetupTab(QWidget):
     def commit(self, key):
         widget = self.gpu_edit if key == "gpu" else self.edits[key]
         self.ctx.set(key, widget.text().strip())
-        if key == "grid_dir":
+        if key in ("grid_dir", "grid_dir_b"):
             self.ctx.grid_changed.emit()
         self.recheck(emit=False)
 
@@ -397,10 +423,14 @@ class SetupTab(QWidget):
         for key, label, is_dir in self.FIELDS:
             path = Path(getattr(self.ctx, key))
             ok = path.is_dir() if is_dir else path.is_file()
-            mark = "\u2714" if ok else "\u2718"
+            mark = "\u2714" if ok else ("\u2013" if key == "grid_dir_b" else "\u2718")
             lines.append(f"{mark}  {label}")
-        phases = list_phases(self.ctx.grid_dir) if Path(self.ctx.grid_dir).is_dir() else []
-        lines.append(f"\nSegmented phases found in LV 3D grid folder: {len(phases)}")
+        for key in RESULT_KEYS:
+            folder = Path(self.ctx.result_dir(key))
+            phases = list_phases(folder) if folder.is_dir() else []
+            lines.append(f"\nSegmented phases found in result {key}: {len(phases)}"
+                         + ("  (the folder is created when step 2 saves a result there)"
+                            if key == "B" and not folder.is_dir() else ""))
         self.status.setText("\n".join(lines))
         if emit:
             self.ctx.grid_changed.emit()
