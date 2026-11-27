@@ -1,12 +1,12 @@
 """
-Fat Cat's Heart - STEP 3: DICOM slices vs segmentation results
+Fat Cat's Heart - DICOM slices vs segmentation results
 ==============================================================
 Shows the original DICOM slice beside the segmentation overlay of Result A and, when a second
 result exists, Result B - plus a panel with both outlines on the same image and Dice scores
-between the two (this slice, this phase, and every phase). Reads lv_3d_grid.npz from step 2;
+between the two (this slice, this phase, and every phase). Reads lv_3d_grid.npz from Segment;
 the DICOM image is read live from the path stored in that file.
 
-GUI: CompareTab (loaded by FatCats_Main)
+GUI: CompareTab (loaded by Main)
 """
 
 import numpy as np
@@ -37,8 +37,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-# shared code: FatCats_Main registers itself under this name when run as a script
-from FatCats_Main import (
+# shared code: Main registers itself under this name when run as a script
+from Main import (
     NPZ_FILENAME,
     PHASE_MATCH_MODES,
     PhaseMatcher,
@@ -73,6 +73,8 @@ CAVITY_RGB = np.array([60, 190, 120], dtype=np.float32)
 
 # masks that are not part of the LV (kept out of the 3D viewer, highlighted here)
 STRAY_RGB = np.array([230, 60, 230], dtype=np.float32)
+RV_WALL_RGB = np.array([235, 190, 50], dtype=np.float32)   # right ventricle: wall (amber)
+RV_CAVITY_RGB = np.array([60, 200, 230], dtype=np.float32)  # right ventricle: cavity (cyan)
 
 
 # colours that identify the two results in the outline comparison panel
@@ -134,12 +136,16 @@ def window_to_uint8(image):
 
 
 def render_segmentation(gray, labels, alpha, show_myo, show_cav, contours, labels_only,
-                        stray=None, show_stray=False):
+                        stray=None, show_stray=False, rv=None, show_rv=False):
     base = np.zeros(gray.shape + (3,), np.float32) if labels_only \
         else np.repeat(gray[..., None], 3, axis=2).astype(np.float32)
     layers = [(labels == 1, MYOCARDIUM_RGB, show_myo), (labels == 2, CAVITY_RGB, show_cav)]
     if stray is not None:
         layers.append((np.asarray(stray, dtype=bool), STRAY_RGB, show_stray))
+    if rv is not None:  # right ventricle (1 wall, 2 cavity), drawn only when Segment produced it
+        rv = np.asarray(rv)
+        layers.append((rv == 1, RV_WALL_RGB, show_rv))
+        layers.append((rv == 2, RV_CAVITY_RGB, show_rv))
     for mask, colour, show in layers:
         if not show:
             continue
@@ -268,7 +274,7 @@ class CompareTab(QWidget):
         self.play_timer.timeout.connect(self.advance)
 
         layout = QVBoxLayout(self)
-        head = QLabel("3  DICOM slices vs segmentation results")
+        head = QLabel("DICOM slices vs segmentation results")
         head.setStyleSheet("font-size: 18px; font-weight: bold;")
         layout.addWidget(head)
 
@@ -338,14 +344,18 @@ class CompareTab(QWidget):
         self.cav_check.setChecked(True)
         self.contour_check = QCheckBox("Outlines only")
         self.labels_check = QCheckBox("Labels only (no image)")
+        self.rv_check = QCheckBox("Right ventricle")
+        self.rv_check.setChecked(True)
+        self.rv_check.setToolTip("Right-ventricle wall (amber) and cavity (cyan), when Segment has "
+                                 "segmented the RV for this result.")
         self.stray_check = QCheckBox("Highlight non-LV masks")
         self.stray_check.setChecked(True)
         self.stray_check.setToolTip("Masks that are not part of the LV are drawn in magenta. "
                                     "They are left out of the 3D viewer and the Dice scores.")
-        self.crop_check = QCheckBox("Zoom to LV")
+        self.crop_check = QCheckBox("Zoom to heart")
         self.diff_check = QCheckBox("A vs B outline panel (same patient)")
         self.diff_check.setChecked(True)
-        for box in (self.myo_check, self.cav_check, self.contour_check,
+        for box in (self.myo_check, self.cav_check, self.rv_check, self.contour_check,
                     self.labels_check, self.stray_check, self.crop_check, self.diff_check):
             box.stateChanged.connect(self.update_view)
             options.addWidget(box)
@@ -468,7 +478,7 @@ class CompareTab(QWidget):
             return
         if len(self.available_results()) < 2:
             QMessageBox.information(self, "Dice", "Needs two results of the same patient: segment "
-                                    "with one model into slot A and another into slot B (step 2).")
+                                    "with one model into slot A and another into slot B (Segment tab).")
             return
         try:
             per_phase, skipped = dice_all_phases(self.ctx.result_dir("A"), self.ctx.result_dir("B"),
@@ -510,7 +520,7 @@ class CompareTab(QWidget):
             if len(results) == 2:
                 msg = "Slot A and slot B have no phase in common."
             else:
-                msg = ("No segmented data found.\nRun step 2 (Segment) or check the result folders "
+                msg = ("No segmented data found.\nRun Segment or check the result folders "
                        "on the Setup tab.")
             self._clear_panels(msg)
             self.info.setText("")
@@ -571,6 +581,8 @@ class CompareTab(QWidget):
                     union = np.zeros(shape, dtype=bool)
                     for other in keys:
                         union |= data[other]["outer"].any(axis=0)
+                        if data[other]["rv"] is not None and self.rv_check.isChecked():
+                            union |= data[other]["rv"]["outer"].any(axis=0)
                     if union.any():
                         r = np.flatnonzero(union.any(axis=1))
                         c = np.flatnonzero(union.any(axis=0))
@@ -589,7 +601,9 @@ class CompareTab(QWidget):
                     gray[key], labels[key], self.alpha_slider.value() / 100.0,
                     self.myo_check.isChecked(), self.cav_check.isChecked(),
                     self.contour_check.isChecked(), self.labels_check.isChecked(),
-                    stray=data[key]["stray"][index[key]], show_stray=self.stray_check.isChecked())
+                    stray=data[key]["stray"][index[key]], show_stray=self.stray_check.isChecked(),
+                    rv=None if data[key]["rv"] is None else data[key]["rv"]["labels"][index[key]],
+                    show_rv=self.rv_check.isChecked())
                 rows, cols = window(key)
                 self.panels[key].set_image(rendered[rows, cols])
                 model = data[key]["model"]
@@ -623,6 +637,9 @@ class CompareTab(QWidget):
                     + (f", trigger {trigger[k]:.0f} ms" if trigger is not None else "")
                     + f" | myocardium {int(np.sum(labels[key] == 1))} px, "
                       f"cavity {int(np.sum(labels[key] == 2))} px"
+                    + ("" if data[key]["rv"] is None else
+                       f" | RV wall {int(np.sum(data[key]['rv']['labels'][k] == 1))} px, "
+                       f"RV cavity {int(np.sum(data[key]['rv']['labels'][k] == 2))} px")
                     + (f", non-LV masks {int(np.sum(data[key]['stray'][k]))} px on this slice "
                        f"({stray_total} in the phase; left out of 3D)" if stray_total else ""))
             if same:

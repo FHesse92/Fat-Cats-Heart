@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - STEP 2: FCN segmentation
+Fat Cat's Heart - FCN segmentation
 ==========================================
 Segments every short-axis cine image with the model chosen on the tab and writes one 3D grid
 per cardiac phase (labels: 0 background, 1 myocardium, 2 LV cavity):
@@ -18,7 +18,7 @@ Models (choose on the tab; each framework is imported only when you press Run):
     downloaded fold weights (folder set on the Setup tab). Same label handling as CineMA.
 
 Backend: segment_short_axis(ctl, ...)
-GUI:     SegmentTab (loaded by FatCats_Main)
+GUI:     SegmentTab (loaded by Main)
 """
 
 import csv
@@ -43,11 +43,12 @@ from PyQt5.QtWidgets import (
     QSpinBox,
 )
 
-# shared code: FatCats_Main registers itself under this name when run as a script
-from FatCats_Main import (
+# shared code: Main registers itself under this name when run as a script
+from Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
+    RV_NPZ_FILENAME,
     RESULT_KEYS,
     TaskTab,
     get_float,
@@ -55,6 +56,7 @@ from FatCats_Main import (
     get_slice_coordinate,
     get_vector,
     list_phases,
+    list_rv_phases,
     slot_name,
     slot_raw,
     slot_reorg,
@@ -590,7 +592,7 @@ def make_physical_grid(records, volume_shape):
 #   - softmax averaged over the fold models and 4 flips (none, left-right, up-down, both)
 #   - output classes: 0 background, 1 right ventricle, 2 myocardium, 3 left ventricle cavity
 # Not included: the repository's 'postprocess' step (its file is not part of what was provided);
-# the LV cleanup of this app (largest connected LV region, non-LV masks shown in step 3) is used.
+# the LV cleanup of this app (largest connected LV region, non-LV masks shown in the 2D Viewer) is used.
 
 PULSE_IMG_SIZE = 256
 PULSE_NUM_CLASSES = 4
@@ -832,10 +834,15 @@ def _store_phase_prediction(ordered, images, prediction, orientation, keep_large
                              f"{record['path']}")
     stack = np.stack(slice_labels, axis=-1)  # (rows, cols, z), still in network label numbers
     outer, inner, labels = cinema_lv_masks(stack, keep_largest)  # PULSE and CineMA number the LV alike
+    rv = (stack == CINEMA_RV).astype(np.uint8)  # these networks label the RV blood pool only
     for k, record in enumerate(ordered):
         record["outer_mask"] = outer[..., k]
         record["inner_mask"] = inner[..., k]
         record["labels"] = labels[..., k]
+        # RV: no separate wall, so outer = inner = the RV mask and the label is 2 (cavity)
+        record["rv_outer_mask"] = rv[..., k]
+        record["rv_inner_mask"] = rv[..., k]
+        record["rv_labels"] = 2 * rv[..., k]
 
 
 def predict_pulse_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest):
@@ -915,6 +922,37 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
             f"myocardium voxels={int(np.sum(labels == 1))}, cavity voxels={int(np.sum(labels == 2))}")
 
 
+def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
+    """Write <Phase_XX>/rv_3d_grid.npz next to the LV grid (same slices, same coordinates)."""
+    records.sort(key=lambda r: (r["slice_coordinate"] is None,
+                                r["slice_coordinate"] if r["slice_coordinate"] is not None else 0.0,
+                                r["path"].name))
+    outer = np.stack([r["rv_outer_mask"] for r in records], axis=0)
+    inner = np.stack([r["rv_inner_mask"] for r in records], axis=0)
+    labels = np.stack([r["rv_labels"] for r in records], axis=0)
+    phase_dir = Path(grid_dir) / f"Phase_{phase_index:02d}"
+    lv_file = phase_dir / NPZ_FILENAME
+    if lv_file.is_file():
+        with np.load(lv_file, allow_pickle=False) as data:
+            lv_shape = data["labels"].shape
+        if lv_shape != labels.shape:
+            raise ValueError(f"the RV masks {labels.shape} do not fit the saved LV grid {lv_shape} "
+                             "(different slices); segment the LV again from the same images")
+    grid_x, grid_y, grid_z = make_physical_grid(records, labels.shape)
+    phase_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        phase_dir / RV_NPZ_FILENAME,
+        rv_labels=labels.astype(np.uint8),
+        rv_outer_mask=outer.astype(np.uint8),
+        rv_inner_mask=inner.astype(np.uint8),
+        grid_x_mm=grid_x, grid_y_mm=grid_y, grid_z_mm=grid_z,
+        source_files=np.asarray([str(r["path"]) for r in records]),
+        segmentation_model=np.asarray(str(model_name)),
+    )
+    ctl.log(f"Phase {phase_index:02d}: RV wall voxels={int(np.sum(labels == 1))}, "
+            f"RV cavity voxels={int(np.sum(labels == 2))}")
+
+
 # ============================================================
 # MODEL CHOICE
 # ============================================================
@@ -923,6 +961,9 @@ MODEL_FCN = "fcn"
 MODEL_CINEMA = "cinema"
 MODEL_PULSE = "pulse"
 MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA, MODEL_PULSE)
+
+STRUCTURE_LV, STRUCTURE_BOTH, STRUCTURE_RV = "lv", "both", "rv"
+STRUCTURES = (STRUCTURE_LV, STRUCTURE_BOTH, STRUCTURE_RV)
 MODEL_LABELS = {
     MODEL_FCN: "FCN (built-in, LVSC weights)",
     MODEL_CINEMA: "CineMA (foundation model, 3D)",
@@ -946,10 +987,14 @@ def select_gpu(ctl, gpu, framework):
 # ============================================================
 
 def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
-                      crop_size, batch_size):
-    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] with the FCN models."""
+                      crop_size, batch_size, prefix=""):
+    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] with the FCN models.
+
+    With prefix="rv_" the same networks (trained on the RVSC right-ventricle data) fill
+    record['rv_outer_mask'], ['rv_inner_mask'] and ['rv_labels'] (1 wall, 2 cavity)."""
+    what = "RV " if prefix else ""
     input_shape = (crop_size, crop_size, 1)
-    ctl.log("Loading FCN models...")
+    ctl.log(f"Loading {what}FCN models...")
     outer_model = fcn_model(input_shape, 2, weights=str(outer_weights))
     inner_model = fcn_model(input_shape, 2, weights=str(inner_weights))
 
@@ -979,8 +1024,8 @@ def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
             ctl.progress(offset + min(start + chunk, len(images)), total_steps)
         return np.concatenate(outputs, axis=0)
 
-    outer_predictions = predict(outer_model, 0, "outer")
-    inner_predictions = predict(inner_model, len(images), "inner")
+    outer_predictions = predict(outer_model, 0, f"{what}outer")
+    inner_predictions = predict(inner_model, len(images), f"{what}inner")
 
     for index, record in enumerate(all_records):
         shape = original_shapes[index]
@@ -988,9 +1033,9 @@ def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
         inner = prediction_to_mask(inner_predictions[index], shape, reshape)
         inner = inner * outer  # cavity cannot lie outside the outer contour
         myocardium = np.clip(outer.astype(np.int16) - inner.astype(np.int16), 0, 1).astype(np.uint8)
-        record["outer_mask"] = outer
-        record["inner_mask"] = inner
-        record["labels"] = myocardium + 2 * inner  # 0 bg, 1 myocardium, 2 cavity
+        record[f"{prefix}outer_mask"] = outer
+        record[f"{prefix}inner_mask"] = inner
+        record[f"{prefix}labels"] = myocardium + 2 * inner  # 0 bg, 1 myocardium/wall, 2 cavity
 
 
 # ============================================================
@@ -1013,6 +1058,7 @@ CINEMA_DATASETS = (
     ("mnms2", "M&Ms2"),
 )
 CINEMA_SEEDS = (0, 1, 2)
+CINEMA_RV = 1
 CINEMA_MYOCARDIUM, CINEMA_CAVITY = 2, 3  # label numbers in the network output
 
 ORIENTATIONS = (
@@ -1200,7 +1246,7 @@ def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slic
         rows, cols = images[0].shape
         if (rows > CINEMA_INPUT_SIZE[1] or cols > CINEMA_INPUT_SIZE[0]) and not warned:
             ctl.log(f"NOTE: images are {rows}x{cols} px; CineMA takes 192x192, so the centre of "
-                    "each image is cropped. Check on the Compare tab that the whole LV is inside.")
+                    "each image is cropped. Check in the 2D Viewer tab that the whole LV is inside.")
             warned = True
         volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
         prediction = cinema_volume_labels(volume, predictor)
@@ -1216,17 +1262,30 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                        gpu, crop_size, batch_size, require_sax, export_csv,
                        cinema_dataset="mnms", cinema_seed=0, orientation=0,
                        reverse_slices=False, keep_largest=True,
-                       pulse_weights="", pulse_fold=None, pulse_flips=True):
-    """Segment every SAX image with the chosen model, then write one 3D labelled grid per phase."""
+                       pulse_weights="", pulse_fold=None, pulse_flips=True,
+                       structure=STRUCTURE_LV, rv_outer_weights="", rv_inner_weights=""):
+    """Segment every SAX image with the chosen model, then write one 3D labelled grid per phase.
+
+    structure: STRUCTURE_LV, STRUCTURE_BOTH (LV and RV) or STRUCTURE_RV (adds the RV to an existing
+    LV result). The FCN gives RV wall + cavity; CineMA and PULSE give the RV cavity only."""
     source_dir, grid_dir = Path(source_dir), Path(grid_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {source_dir}")
     if model not in MODEL_KEYS:
         raise ValueError(f"Unknown model: {model!r}")
+    if structure not in STRUCTURES:
+        raise ValueError(f"Unknown structure: {structure!r}")
+    do_lv = structure in (STRUCTURE_LV, STRUCTURE_BOTH)
+    do_rv = structure in (STRUCTURE_RV, STRUCTURE_BOTH)
+    if structure == STRUCTURE_RV and not list_phases(grid_dir):
+        raise ValueError(f"No left-ventricle result found in:\n{grid_dir}\n\nThe RV is saved next "
+                         "to the LV grids: run the LV (or 'Left + right ventricle') first.")
 
     # --- load the framework and model first, so a missing package or weights fails early ---
     if model == MODEL_FCN:
-        for weights in (outer_weights, inner_weights):
+        needed = ((outer_weights, inner_weights) if do_lv else ()) + \
+                 ((rv_outer_weights, rv_inner_weights) if do_rv else ())
+        for weights in needed:
             if not Path(weights).is_file():
                 raise FileNotFoundError(f"Model weights not found: {weights}")
         select_gpu(ctl, gpu, "tensorflow")
@@ -1268,8 +1327,12 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
             phase_groups[phase_index].append(record)
 
     if model == MODEL_FCN:
-        predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
-                          crop_size, batch_size)
+        if do_lv:
+            predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
+                              crop_size, batch_size)
+        if do_rv:
+            predict_fcn_masks(ctl, all_records, fcn_model, rv_outer_weights, rv_inner_weights,
+                              crop_size, batch_size, prefix="rv_")
     elif model == MODEL_PULSE:
         predict_pulse_masks(ctl, phase_groups, predictor, int(orientation),
                             bool(reverse_slices), bool(keep_largest))
@@ -1285,17 +1348,22 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
             ctl.log(f"WARNING Phase {phase_index:02d}: {len(phase_records)} images "
                     f"for {len(by_series)} series.")
         try:
-            save_phase_grid(ctl, grid_dir, phase_index, phase_records, export_csv,
-                            model_name=model_name)
+            if do_lv:
+                save_phase_grid(ctl, grid_dir, phase_index, phase_records, export_csv,
+                                model_name=model_name)
+            if do_rv:
+                save_rv_grid(ctl, grid_dir, phase_index, phase_records,
+                             model_name=f"{model_name} (RVSC right-ventricle weights)" if model == MODEL_FCN
+                             else f"{model_name} (RV cavity)")
         except Exception as exc:  # noqa: BLE001
             failed_phases.append(phase_index)
             ctl.log(f"ERROR Phase {phase_index:02d} not saved: {exc}")
 
     stale = [p for p in list_phases(grid_dir)
-             if (grid_dir / f"Phase_{p:02d}" / DISPLACEMENT_FILENAME).is_file()]
+             if do_lv and (grid_dir / f"Phase_{p:02d}" / DISPLACEMENT_FILENAME).is_file()]
     if stale:
         ctl.log("\nNOTE: displacement files from an earlier run exist. They were computed on the "
-                "previous segmentation - re-run step 4 (Displacement).")
+                "previous segmentation - re-run Displacement.")
     ctl.log("\nSegmentation finished." + (f" Failed phases: {failed_phases}" if failed_phases else ""))
     ctl.log(f"Model: {model_name}")
     ctl.log(f"3D phase grids saved under: {grid_dir}")
@@ -1311,10 +1379,10 @@ class SegmentTab(TaskTab):
     FCN_NOTE = ("Built-in FCN: separate outer- and inner-contour networks on a centre crop. "
                 "Needs TensorFlow/Keras and the two .h5 weights files from the Setup tab.")
     CINEMA_NOTE = ("CineMA: 3D foundation model (192 x 192 px, up to 16 slices per window) that "
-                   "segments LV myocardium, LV cavity and RV for each phase (the RV is ignored "
-                   "here). Needs PyTorch and the 'cinema' package (pip install "
+                   "segments LV myocardium, LV cavity and RV for each phase (the RV cavity is "
+                   "saved when 'Structures to segment' includes the right ventricle). Needs PyTorch and the 'cinema' package (pip install "
                    "git+https://github.com/mathpluscode/CineMA); the weights download from "
-                   "Hugging Face on the first run. Open the Compare tab afterwards to check the "
+                   "Hugging Face on the first run. Open the 2D Viewer tab afterwards to check the "
                    "outlines sit on the heart; if they look rotated or mirrored, change the "
                    "image orientation or reverse the slice order below and run again.")
 
@@ -1322,15 +1390,15 @@ class SegmentTab(TaskTab):
                   "per slice with its neighbouring slices as extra channels. Runs all five fold "
                   "models with 4-way flip averaging (slow on CPU). Needs PyTorch, 'transformers' "
                   "(pip install transformers) and the fold weights folder from the Setup tab. "
-                  "Check the outlines on the Compare tab; if they look rotated or mirrored, "
+                  "Check the outlines in the 2D Viewer tab; if they look rotated or mirrored, "
                   "change the image orientation or reverse the slice order and run again.")
 
     def __init__(self, ctx):
         super().__init__(
-            ctx, "2  Segment",
+            ctx, "Segment",
             "Labels every short-axis cine image (0 = background, 1 = myocardium, 2 = LV cavity) "
             "and writes one 3D grid per cardiac phase to "
-            "<result folder>/Phase_XX/lv_3d_grid.npz. To compare two models, run one into "
+            "<result folder>/Phase_XX/lv_3d_grid.npz. The right ventricle (RV: 1 wall, 2 cavity) can be added as rv_3d_grid.npz. To compare two models, run one into "
             "Result A and the other into Result B (both folders are set on the Setup tab); the "
             "Compare and 3D Viewer tabs then show them together.")
         self.model_combo = QComboBox()
@@ -1341,6 +1409,18 @@ class SegmentTab(TaskTab):
         self.model_note = QLabel()
         self.model_note.setWordWrap(True)
         self.form.addRow(self.model_note)
+        self.structure_combo = QComboBox()
+        self.structure_combo.addItem("Left ventricle", STRUCTURE_LV)
+        self.structure_combo.addItem("Left + right ventricle", STRUCTURE_BOTH)
+        self.structure_combo.addItem("Right ventricle only (adds to an existing LV result)",
+                                     STRUCTURE_RV)
+        self.structure_combo.setToolTip(
+            "The right ventricle is saved as rv_3d_grid.npz next to each lv_3d_grid.npz and shows "
+            "up in the 2D and 3D Viewers whenever it exists. FCN uses the two RV weights files "
+            "from the Setup tab and gives wall + cavity; CineMA and PULSE give the RV cavity "
+            "only (they label no RV wall).")
+        self.structure_combo.currentIndexChanged.connect(self._model_changed)
+        self.form.addRow("Structures to segment", self.structure_combo)
         self.result_combo = QComboBox()
         for key in RESULT_KEYS:
             self.result_combo.addItem(f"Slot {key}", key)
@@ -1420,9 +1500,15 @@ class SegmentTab(TaskTab):
         if not source.is_dir():
             raise ValueError(f"Image folder of slot {slot} ({slot_name(ctx, slot)}) not found:\n"
                              f"{source}\n\nSet it on the Setup tab.")
+        structure = self.structure_combo.currentData()
         if model == MODEL_FCN:
-            for label, path in (("Outer weights", ctx.outer_weights),
-                                ("Inner weights", ctx.inner_weights)):
+            wanted = []
+            if structure != STRUCTURE_RV:
+                wanted += [("Outer weights", ctx.outer_weights), ("Inner weights", ctx.inner_weights)]
+            if structure != STRUCTURE_LV:
+                wanted += [("RV outer weights", ctx.rv_outer_weights),
+                           ("RV inner weights", ctx.rv_inner_weights)]
+            for label, path in wanted:
                 if not Path(path).is_file():
                     raise ValueError(f"{label} file not found:\n{path}\n\nSet it on the Setup tab.")
 
@@ -1435,7 +1521,15 @@ class SegmentTab(TaskTab):
         if not str(target).strip():
             raise ValueError("The result folder is empty - set it on the Setup tab.")
         existing = list_phases(target) if Path(target).is_dir() else []
-        if existing and QMessageBox.question(
+        if structure == STRUCTURE_RV:
+            existing_rv = list_rv_phases(target) if existing else []
+            if existing_rv and QMessageBox.question(
+                    self, APP_NAME,
+                    f"{len(existing_rv)} phases already have a right-ventricle result in:\n{target}\n\n"
+                    "They will be overwritten (the left-ventricle result is kept).\n\nContinue?"
+            ) != QMessageBox.Yes:
+                return None
+        elif existing and QMessageBox.question(
                 self, APP_NAME,
                 f"{len(existing)} segmented phases already exist in:\n{target}\n\n"
                 "They will be overwritten, and any displacement files will be out of date.\n"
@@ -1450,7 +1544,8 @@ class SegmentTab(TaskTab):
                 self.orient_combo.currentIndex(), self.reverse_check.isChecked(),
                 self.keep_check.isChecked(),
                 ctx.pulse_weights, self.pulse_fold_combo.currentData(),
-                self.pulse_flip_check.isChecked())
+                self.pulse_flip_check.isChecked(),
+                structure, ctx.rv_outer_weights, ctx.rv_inner_weights)
         return lambda ctl: segment_short_axis(ctl, *args)
 
     def after_success(self, result):

@@ -1,12 +1,12 @@
 """
-Fat Cat's Heart - STEP 1: re-organise raw CMRI images
+Fat Cat's Heart - re-organise raw CMRI images
 =====================================================
 Copies raw DICOM files into SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING / DERIVED folders,
 grouping SAX and flow images into Phase_XX folders by TriggerTime rank, and writes
 grouping_report.csv. Originals are never moved.
 
 Backend: reorganise_dicoms(ctl, input_dir, output_dir, clear_previous)
-GUI:     ReorganiseTab (loaded by FatCats_Main)
+GUI:     ReorganiseTab (loaded by Main)
 """
 
 import csv
@@ -22,8 +22,8 @@ from PyQt5.QtWidgets import (
     QMessageBox,
 )
 
-# shared code: FatCats_Main registers itself under this name when run as a script
-from FatCats_Main import (
+# shared code: Main registers itself under this name when run as a script
+from Main import (
     APP_NAME,
     RESULT_KEYS,
     TaskTab,
@@ -247,20 +247,29 @@ def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
 class ReorganiseTab(TaskTab):
     def __init__(self, ctx):
         super().__init__(
-            ctx, "1  Re-organise raw CMRI images",
+            ctx, "Re-Organise Raw CMRI Images",
             "Copies the raw DICOM files into SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING / DERIVED "
             "folders, with SAX and flow images grouped into Phase_XX folders by TriggerTime rank. "
             "Originals are never moved. A grouping_report.csv is written to the output folder.")
         self.slot_combo = QComboBox()
         for key in RESULT_KEYS:
-            self.slot_combo.addItem(f"Slot {key}", key)
-        self.slot_combo.addItem("Both slots", "AB")
+            self.slot_combo.addItem(slot_name(ctx, key), key)  # the names from the Setup tab
+        self.slot_combo.addItem("Both", "AB")
         self.slot_combo.setToolTip("Slot A and B can hold two different patients (set their raw and "
                                    "re-organised folders on the Setup tab).")
         self.form.addRow("Re-organise images of", self.slot_combo)
+        self.update_slot_names()
+        ctx.grid_changed.connect(self.update_slot_names)  # also emitted when a name is edited
         self.clear_check = QCheckBox("Delete the previous output folder first")
         self.clear_check.setToolTip("Only tick this if the output folder holds generated results only.")
         self.form.addRow(self.clear_check)
+
+    def update_slot_names(self):
+        """Show the patient / model names typed on the Setup tab in the list."""
+        names = [slot_name(self.ctx, key) for key in RESULT_KEYS]
+        for index, name in enumerate(names):
+            self.slot_combo.setItemText(index, name)
+        self.slot_combo.setItemText(len(names), " and ".join(names))
 
     def make_job(self):
         jobs, seen = [], set()

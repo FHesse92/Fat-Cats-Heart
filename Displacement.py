@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - STEP 4: displacement (Demons registration)
+Fat Cat's Heart - displacement (Demons registration)
 ============================================================
 Registers the end-diastolic (ED) volume to every other phase using the DICOM intensities
 referenced by the segmentation files, and saves lv_displacement.npz beside each phase's
@@ -9,7 +9,7 @@ phase->ED field on the phase grid, in patient-coordinate millimetres.
 Needs SimpleITK.
 
 Backend: run_displacement(ctl, ...)
-GUI:     DisplacementTab (loaded by FatCats_Main)
+GUI:     DisplacementTab (loaded by Main)
 """
 
 import numpy as np
@@ -24,8 +24,8 @@ from PyQt5.QtWidgets import (
     QSpinBox,
 )
 
-# shared code: FatCats_Main registers itself under this name when run as a script
-from FatCats_Main import (
+# shared code: Main registers itself under this name when run as a script
+from Main import (
     DISPLACEMENT_FILENAME,
     RESULT_KEYS,
     TaskTab,
@@ -121,7 +121,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
     grid_dir = Path(grid_dir)
     phases = list_phases(grid_dir)
     if not phases:
-        raise FileNotFoundError(f"No segmented phases in {grid_dir}. Run step 2 first.")
+        raise FileNotFoundError(f"No segmented phases in {grid_dir}. Run Segment first.")
 
     if reference is None:
         reference, volumes, smooth = detect_ed_phase(grid_dir, phases)
@@ -251,7 +251,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
 class DisplacementTab(TaskTab):
     def __init__(self, ctx):
         super().__init__(
-            ctx, "4  Compute displacement",
+            ctx, "Compute displacement",
             "Demons registration of the end-diastolic (ED) volume to every other phase, using the "
             "DICOM intensities referenced by the segmentation files. Saves lv_displacement.npz "
             "beside each phase's lv_3d_grid.npz: a forward ED\u2192phase field on the ED grid and "
@@ -292,7 +292,7 @@ class DisplacementTab(TaskTab):
             folder = self.ctx.result_dir(key)
             if not list_phases(folder):
                 raise ValueError(f"No segmented phases found for slot {key} in:\n{folder}\n\n"
-                                 "Run step 2 (Segment) first, or check the folders on the Setup tab.")
+                                 "Run Segment first, or check the folders on the Setup tab.")
             folders.append((key, folder))
         settings = (None if self.auto_check.isChecked() else self.ref_spin.value(),
                     self.iter_spin.value(), self.smooth_spin.value(),

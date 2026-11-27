@@ -3,29 +3,29 @@ Fat Cat's Heart - MAIN
 ======================
 Launcher, main window and the code every step shares. Run this file:
 
-    python FatCats_Main.py            (add --no-viewer to start without the 3D tab)
+    python Main.py            (add --no-viewer to start without the 3D tab)
 
 Keep these six files in ONE folder:
 
-    FatCats_Main.py                   this file: window, Setup tab, shared helpers
-    FatCats_Step1_Reorganise.py       1  re-organise raw CMRI DICOM
-    FatCats_Step2_Segment.py          2  FCN segmentation -> LV_3D_Grid
-    FatCats_Step3_Compare.py          3  DICOM vs segmentation, side by side
-    FatCats_Step4_Displacement.py     4  Demons displacement
-    FatCats_Step5_Viewer.py           5  3D SDF mesh, displacement / strain viewer
+    Main.py                   this file: window, Setup tab, shared helpers
+    Reorganise.py             re-organise raw CMRI DICOM
+    Segment.py                FCN / CineMA / PULSE segmentation -> LV_3D_Grid
+    Displacement.py           Demons displacement
+    2DViewer.py               2D Viewer: DICOM vs segmentation, side by side
+    3DViewer.py               3D Viewer: SDF mesh, displacement / strain
 
-Each step module imports its shared pieces from FatCats_Main, so do not rename this file.
+Each of the other modules imports its shared pieces from Main, so do not rename this file.
 
 Install (Python 3.9+):
     pip install numpy scipy pydicom PyQt5 pyvista pyvistaqt scikit-image
     pip install SimpleITK imageio imageio-ffmpeg opencv-python
-    (plus TensorFlow/Keras - only needed for step 2)
+    (plus TensorFlow/Keras - only needed for Segment)
 
 Slots: the app holds up to two datasets, slot A and slot B. Each has its own results folder and
 optionally its own images, so the slots can be two models on one patient (slot-B image folders blank)
 or two different patients. Set names and folders on the Setup tab.
 
-Step 2 contains its own FCN model and helpers (needs TensorFlow). Alternatively it can use
+The Segment module contains its own FCN model and helpers (needs TensorFlow). Alternatively it can use
 PULSE (needs PyTorch and: pip install transformers ; weights folder set on the Setup tab).
 CineMA (needs PyTorch and: pip install git+https://github.com/mathpluscode/CineMA ; the weights
 download from Hugging Face on first use).
@@ -79,12 +79,17 @@ DEFAULTS = {
     "reorg_dir_b": "",  # blank = the same re-organised folder as slot A
     "outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_o.h5",
     "inner_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_i.h5",
+    "rv_outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\rvsc_o.h5",
+    "rv_inner_weights": _BASE + r"\Software\FaronCode\FCN\weights\rvsc_i.h5",
     "pulse_weights": _BASE + r"\Software\PULSE\checkpoints\folds_vdino",
     "gpu": "",
 }
 
 
 NPZ_FILENAME = "lv_3d_grid.npz"
+
+
+RV_NPZ_FILENAME = "rv_3d_grid.npz"  # right-ventricle masks of the same phase and slices (optional)
 
 
 DISPLACEMENT_FILENAME = "lv_displacement.npz"
@@ -199,7 +204,7 @@ class Worker(QThread):
 
 
 # ============================================================
-# SHARED DICOM METADATA HELPERS (steps 1 and 2)
+# SHARED DICOM METADATA HELPERS (Re-Organise and Segment)
 # ============================================================
 
 
@@ -241,7 +246,7 @@ def get_slice_coordinate(ds):
 
 
 # ============================================================
-# SHARED DATA ACCESS (LV_3D_Grid written by step 2, read by steps 3, 4 and 5)
+# SHARED DATA ACCESS (LV_3D_Grid written by Segment, read by the viewers and Displacement)
 # ============================================================
 
 
@@ -350,6 +355,35 @@ def split_lv_and_stray(labels, outer, inner, bridge_px=STRAY_BRIDGE_PX):
     return outer & keep, inner & keep, base & ~keep
 
 
+def list_rv_phases(grid_dir):
+    """Phases of a result folder that also have a right-ventricle file."""
+    return [p for p in list_phases(grid_dir)
+            if (Path(grid_dir) / f"Phase_{p:02d}" / RV_NPZ_FILENAME).is_file()]
+
+
+def load_rv_phase(grid_dir, phase_index, shape):
+    """Right-ventricle masks of one phase, or None when Segment has not segmented the RV (or the
+    file belongs to a different slice stack than the LV grid). RV labels: 1 wall, 2 cavity."""
+    rv_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / RV_NPZ_FILENAME
+    if not rv_file.is_file():
+        return None
+    try:
+        with np.load(rv_file, allow_pickle=False) as data:
+            outer = data["rv_outer_mask"].copy() > 0
+            inner = data["rv_inner_mask"].copy() > 0
+            model = str(data["segmentation_model"]) if "segmentation_model" in data else ""
+    except (KeyError, ValueError, OSError):
+        return None
+    if outer.shape != tuple(shape) or inner.shape != outer.shape:
+        return None
+    # keep one connected structure, like the LV (small stray detections elsewhere are dropped)
+    labels = (outer & ~inner).astype(np.uint8) + 2 * inner.astype(np.uint8)
+    outer, inner, stray = split_lv_and_stray(labels, outer, inner)
+    labels = np.where(stray, 0, labels).astype(np.uint8)
+    return {"labels": labels, "outer": outer, "inner": inner, "wall": outer & ~inner,
+            "model": model}
+
+
 def load_phase(grid_dir, phase_index, remove_stray=True):
     npz_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / NPZ_FILENAME
     if not npz_file.is_file():
@@ -381,9 +415,12 @@ def load_phase(grid_dir, phase_index, remove_stray=True):
     else:
         stray = np.zeros(outer.shape, dtype=bool)
 
+    rv = load_rv_phase(grid_dir, phase_index, labels.shape)
+
     return {
+        "rv": rv,          # right ventricle {"labels", "outer", "inner", "wall", "model"} or None
         "labels": labels,  # LV only (1 myocardium, 2 cavity); stray masks are in "stray"
-        "stray": stray,    # masks that are not part of the LV, shown in step 3 but never meshed
+        "stray": stray,    # masks that are not part of the LV, shown in the 2D Viewer but never meshed
         "outer": outer,
         "inner": inner,
         "myocardium": outer & ~inner,
@@ -615,16 +652,21 @@ class SetupTab(QWidget):
         ("raw_dir_b", "Raw CMRI DICOM Folder", True),
         ("reorg_dir_b", "Re-organised CMRI DICOM Folder", True),
         ("grid_dir_b", "Results Folder: Geometry and Displacement", True),
-        ("outer_weights", "Outer-Contour Weights (.h5)", False),
-        ("inner_weights", "Inner-Contour Weights (.h5)", False),
+        ("outer_weights", "LV Outer-Contour Weights (.h5)", False),
+        ("inner_weights", "LV Inner-Contour Weights (.h5)", False),
+        ("rv_outer_weights", "RV Outer-Contour Weights (.h5)", False),
+        ("rv_inner_weights", "RV Inner-Contour Weights (.h5)", False),
         ("pulse_weights", "Weights (Fold_*/best_model.pth)", True),
     )
 
-    MODEL_OF = {"outer_weights": "FCN", "inner_weights": "FCN", "pulse_weights": "PULSE"}
-    INDENTED = ("outer_weights", "inner_weights", "pulse_weights", "raw_dir", "reorg_dir", "grid_dir", "raw_dir_b", "reorg_dir_b", "grid_dir_b")
+    MODEL_OF = {"outer_weights": "FCN", "inner_weights": "FCN", "rv_outer_weights": "FCN",
+                "rv_inner_weights": "FCN", "pulse_weights": "PULSE"}
+    INDENTED = ("outer_weights", "inner_weights", "rv_outer_weights", "rv_inner_weights",
+                "pulse_weights", "raw_dir", "reorg_dir", "grid_dir", "raw_dir_b", "reorg_dir_b", "grid_dir_b")
     PATIENT_OF = {"name_a": "A", "raw_dir": "A", "reorg_dir": "A", "grid_dir": "A",
                   "name_b": "B", "raw_dir_b": "B", "reorg_dir_b": "B", "grid_dir_b": "B"}
-    MODEL_KEYS = ("outer_weights", "inner_weights", "pulse_weights")  # go in the AI model box
+    MODEL_KEYS = ("outer_weights", "inner_weights", "rv_outer_weights", "rv_inner_weights",
+                  "pulse_weights")  # go in the AI model box
 
     def __init__(self, ctx):
         super().__init__()
@@ -636,8 +678,7 @@ class SetupTab(QWidget):
         title.setStyleSheet("font-size: 26px; font-weight: bold;")
         layout.addWidget(title)
         layout.addWidget(QLabel(
-            "Cardiac MRI heart analysis pipeline: Re-Organise -> Segment -> Compare in 2D -> "
-            "Displacement -> Compare in 3D\nFolders are saved automatically and shared by "
+            "Cardiac MRI heart analysis pipeline: Re-Organise -> Segment -> Displacement\nFolders are saved automatically and shared by "
             "every tab."))
 
         # two separate orange boxes: folders (slot A name first) and AI model files
@@ -716,7 +757,8 @@ class SetupTab(QWidget):
 
     def recheck(self, emit=True):
         lines = []
-        optional = ("grid_dir_b", "pulse_weights", "raw_dir_b", "reorg_dir_b")
+        optional = ("grid_dir_b", "pulse_weights", "raw_dir_b", "reorg_dir_b",
+                    "rv_outer_weights", "rv_inner_weights")
         for key, label, is_dir in self.FIELDS:
             if is_dir is None:
                 continue
@@ -739,7 +781,7 @@ class SetupTab(QWidget):
             folder = Path(self.ctx.result_dir(key))
             phases = list_phases(folder) if folder.is_dir() else []
             lines.append(f"Segmented phases in slot {key} ({slot_name(self.ctx, key)}): {len(phases)}"
-                         + ("  (the folder is created when step 2 saves a result there)"
+                         + ("  (the folder is created when Segment saves a result there)"
                             if key == "B" and not folder.is_dir() else ""))
         self.status.setText("\n".join(lines))
         if emit:
@@ -1073,13 +1115,13 @@ def make_app_icon():
 class MainWindow(QMainWindow):
 
     # (tab title, module, class). Modules are imported here, not at the top of this file,
-    # because every step module imports shared code back from FatCats_Main.
+    # because every step module imports shared code back from Main.
     STEP_TABS = (
-        ("Re-Organise", "FatCats_Step1_Reorganise", "ReorganiseTab"),
-        ("Segment", "FatCats_Step2_Segment", "SegmentTab"),
-        ("Compare in 2D", "FatCats_Step3_Compare", "CompareTab"),
-        ("Displacement", "FatCats_Step4_Displacement", "DisplacementTab"),
-        ("Compare in 3D", "FatCats_Step5_Viewer", "ViewerTab"),
+        ("Re-Organise", "Reorganise", "ReorganiseTab"),
+        ("Segment", "Segment", "SegmentTab"),
+        ("Displacement", "Displacement", "DisplacementTab"),
+        ("2D Viewer", "2DViewer", "CompareTab"),
+        ("3D Viewer", "3DViewer", "ViewerTab"),
     )
 
     def __init__(self, use_viewer=True):
@@ -1161,7 +1203,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # The step modules do `from FatCats_Main import ...`. When this file is run as a script it is
+    # The step modules do `from Main import ...`. When this file is run as a script it is
     # called "__main__", so register it under its real name; otherwise Python would load a second copy.
-    sys.modules.setdefault("FatCats_Main", sys.modules["__main__"])
+    sys.modules.setdefault("Main", sys.modules["__main__"])
     main()

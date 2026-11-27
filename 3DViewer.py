@@ -1,13 +1,13 @@
 """
-Fat Cat's Heart - STEP 5: 3D viewer
+Fat Cat's Heart - 3D viewer
 ===================================
 Signed-distance-field mesh of the myocardium, cavity or outer contour, coloured by
 displacement or Green-Lagrange strain, with phase playback, VTP mesh export and MP4 export.
-Reads lv_3d_grid.npz (step 2) and lv_displacement.npz (step 4).
+Reads lv_3d_grid.npz (Segment) and lv_displacement.npz (Displacement).
 
 Needs pyvista, pyvistaqt and scikit-image (the rest of the app still works without them).
 
-GUI: ViewerTab (loaded by FatCats_Main)
+GUI: ViewerTab (loaded by Main)
 """
 
 import numpy as np
@@ -45,8 +45,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-# shared code: FatCats_Main registers itself under this name when run as a script
-from FatCats_Main import (
+# shared code: Main registers itself under this name when run as a script
+from Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
     PHASE_MATCH_MODES,
@@ -104,6 +104,7 @@ RESULT_MODES = (
 
 
 RESULT_COLOURS = {"A": "cornflowerblue", "B": "orange"}  # when both results are drawn
+RV_COLOURS = {"A": "gold", "B": "mediumpurple"}  # right-ventricle surface of each result
 
 
 SIDE_BY_SIDE_GAP_MM = 10.0  # empty space between the two hearts in the side-by-side view
@@ -811,7 +812,7 @@ class ViewerTab(QWidget):
         self.result_combo.addItems([label for label, _ in RESULT_MODES])
         self.result_mode_labels = [label for label, _ in RESULT_MODES]
         self.result_combo.setToolTip(
-            "Result A and B are set on the Setup tab and filled by step 2. The two-result modes "
+            "Result A and B are set on the Setup tab and filled by Segment. The two-result modes "
             "show both in one scene so the models can be compared directly.")
         self.result_combo.currentIndexChanged.connect(self.result_mode_changed)
         layout.addWidget(self.result_combo)
@@ -884,6 +885,15 @@ class ViewerTab(QWidget):
             "next to it are less reliable. Unticked: show the surface exactly as segmented.")
         self.close_ends_check.stateChanged.connect(lambda *_: self.render())
         layout.addWidget(self.close_ends_check)
+
+        self.rv_check = QCheckBox("Show right ventricle (when segmented)")
+        self.rv_check.setChecked(True)
+        self.rv_check.setToolTip(
+            "Adds the right-ventricle surface from the Segment tab (FCN) for the chosen 'Surface to "
+            "display' (wall, cavity or outer contour). It is drawn from the actual phase without "
+            "displacement or strain, and is not exported.")
+        self.rv_check.stateChanged.connect(lambda *_: self.render())
+        layout.addWidget(self.rv_check)
 
         self.ef_check = QCheckBox("Show ejection-fraction plot")
         self.ef_check.setChecked(True)
@@ -1024,7 +1034,7 @@ class ViewerTab(QWidget):
         return self.ctx.result_dir(result)
 
     def _reference(self, result):
-        """ED phase of one result (stored by step 4, else detected from the cavity volumes)."""
+        """ED phase of one result (stored by Displacement, else detected from the cavity volumes)."""
         if result not in self.references:
             phases = self.phases_by_result.get(result) or []
             if not phases:
@@ -1075,7 +1085,7 @@ class ViewerTab(QWidget):
         if not path.is_file():
             raise FileNotFoundError(
                 f"Displacement field of result {result} not found: {path}\n"
-                "Run step 4 (Displacement) for that result first.")
+                "Run Displacement for that result first.")
 
         with np.load(path, allow_pickle=False) as data:
             stored_reference = int(data["reference_phase"]) if "reference_phase" in data else None
@@ -1086,7 +1096,7 @@ class ViewerTab(QWidget):
             if missing:
                 raise KeyError(
                     f"{path.name} does not contain {'inverse ' if inverse else ''}displacement "
-                    f"arrays: {missing}. Re-run step 4"
+                    f"arrays: {missing}. Re-run Displacement"
                     + (" with 'Also compute inverse fields' ticked." if inverse else "."))
             field = data[f"{prefix}displacement"].astype(np.float32)
             spacing = data[f"{prefix}spacing"].astype(np.float64)
@@ -1097,7 +1107,7 @@ class ViewerTab(QWidget):
         if stored_reference is not None and stored_reference != reference:
             raise ValueError(
                 f"{path.name} was calculated relative to phase {stored_reference:02d}, but the "
-                f"viewer reference of result {result} is {reference:02d}. Re-run step 4.")
+                f"viewer reference of result {result} is {reference:02d}. Re-run Displacement.")
         if field.ndim != 4 or field.shape[-1] != 3:
             raise ValueError(f"Expected displacement array (z,y,x,3), got {field.shape}")
         return {"field": field, "spacing": spacing, "direction": direction, "origin": origin}
@@ -1168,7 +1178,7 @@ class ViewerTab(QWidget):
             self.clear_surfaces()
             self.phase_slider.setEnabled(False)
             if empty:
-                text = (f"Slot {', '.join(empty)} has no segmented phases. Run step 2 (Segment) "
+                text = (f"Slot {', '.join(empty)} has no segmented phases. Run Segment "
                         "and save to that slot, or check the folders on the Setup tab.")
             else:
                 text = "Slot A and slot B have no phase in common."
@@ -1396,6 +1406,56 @@ class ViewerTab(QWidget):
             mesh, scalars=scalar, cmap=cmap, clim=clim, show_scalar_bar=show_bar,
             scalar_bar_args={"title": title, "vertical": True}, opacity=opacity, **look)
 
+    def _add_rv_surfaces(self, results, shown, mode, selected_surface, geometry_source, offset):
+        """Right-ventricle surface of every shown result that has one. Returns info lines."""
+        if getattr(self, "rv_check", None) is None or not self.rv_check.isChecked():
+            return []
+        if geometry_source == "Displacement-deformed ED":
+            return ["Right ventricle: not shown (displacement is computed for the LV only)"]
+        both = len(results) == 2
+        lines = []
+        for result in results:
+            name = slot_name(self.ctx, result)
+            phase = shown[result] if geometry_source == "Actual selected phase" \
+                else self._reference(result)
+            data = self._phase(result, phase)
+            rv = data.get("rv")
+            if rv is None:
+                lines.append(f"{name}: no right-ventricle result (Segment tab, FCN)")
+                continue
+            mask = {"Myocardium": rv["wall"], "LV cavity": rv["inner"]}.get(selected_surface,
+                                                                              rv["outer"])
+            if not mask.any():
+                lines.append(f"{name}: no right-ventricle {'wall' if selected_surface == 'Myocardium' and rv['inner'].any() else 'mask'}"
+                             f" in phase {phase:02d}" + (" (this model labels the RV cavity only)"
+                             if selected_surface == "Myocardium" and rv["inner"].any() else ""))
+                continue
+            try:
+                mesh, _ = reconstruct_sdf_mesh(
+                    mask=mask, x=data["x"], y=data["y"], z=data["z"],
+                    smoothing_mm=self.sdf_spin.value(),
+                    mesh_iterations=self.iteration_spin.value(),
+                    relaxation=self.relax_spin.value(),
+                    close_ends=self.close_ends_check.isChecked())
+            except Exception as error:  # noqa: BLE001 - the LV view must still render
+                lines.append(f"{name}: right ventricle could not be meshed: {error}")
+                continue
+            if result == "B" and offset is not None and np.any(offset):
+                mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
+            colour = RV_COLOURS[result] if both else "gold"
+            key = f"rv_{result}"
+            if both and mode == MODE_OVERLAID and result == "B":
+                actor = self.plotter.add_mesh(mesh, color=colour, style="wireframe",
+                                              line_width=1.5, name=key)
+            else:
+                actor = self.plotter.add_mesh(
+                    mesh, color=colour, opacity=0.4 if (both and mode == MODE_OVERLAID) else 1.0,
+                    smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
+                    specular=0.4, specular_power=30, name=key)
+            self.surface_actors[key] = actor
+            lines.append(f"{name}: right ventricle {mesh.n_points:,} points, phase {phase:02d}")
+        return lines
+
     def render(self, silent=False):
         """Build and display the mesh(es). Returns True on success."""
         if self.plotter is None or not self.phases:
@@ -1442,6 +1502,7 @@ class ViewerTab(QWidget):
             self.clear_surfaces()
             self.current_meshes = {r: s["mesh"].copy() for r, s in surfaces.items()}  # true position
 
+            offset = None
             if len(results) == 2:
                 # One fixed offset for every phase, so B only moves when its segmentation does.
                 offset = self._display_offset(mode)
@@ -1453,6 +1514,9 @@ class ViewerTab(QWidget):
                 self.surface_actors[result] = self._add_surface(
                     result, surfaces[result], results, mode, selected_surface, colouring,
                     show_bar=(index == 0))
+
+            rv_lines = self._add_rv_surfaces(results, shown, mode, selected_surface,
+                                             geometry_source, offset)
 
             if self.first_render:
                 self.plotter.reset_camera()
@@ -1504,6 +1568,7 @@ class ViewerTab(QWidget):
                 if different:
                     lines.append("Different patients: phases are matched by phase number, not by "
                                  "time in the cardiac cycle.")
+            lines.extend(rv_lines)
             if geometry_source == "Displacement-deformed ED":
                 lines.append(f"Deformation scale: {self.deformation_scale_spin.value():.2f}x")
             self.info_label.setText("\n".join(line for line in lines if line) + distance_text)
