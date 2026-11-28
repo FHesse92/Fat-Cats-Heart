@@ -1,7 +1,7 @@
 """
 Fat Cat's Heart - 3D viewer
 ===================================
-Signed-distance-field mesh of the myocardium, cavity or outer contour, coloured by
+Signed-distance-field mesh of the LV wall or cavity, or the RV wall or cavity, coloured by
 displacement or Green-Lagrange strain, with phase playback, VTP mesh export and MP4 export.
 Reads lv_3d_grid.npz (Segment) and lv_displacement.npz (Displacement).
 
@@ -10,6 +10,7 @@ Needs pyvista, pyvistaqt and scikit-image (the rest of the app still works witho
 GUI: ViewerTab (loaded by Main)
 """
 
+from html import escape
 import numpy as np
 import traceback
 
@@ -25,17 +26,24 @@ from scipy.ndimage import (
 
 from scipy.spatial import cKDTree
 
-from PyQt5.QtCore import QPointF, QRectF, QTimer, QUrl, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRectF, QTimer, QUrl, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
+    QSplitter,
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -46,6 +54,7 @@ from PyQt5.QtWidgets import (
 )
 
 # shared code: Main registers itself under this name when run as a script
+from Reorganise import RICH_ROLE, RichComboBox, name_html  # drop-down that can colour a word
 from Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
@@ -56,6 +65,7 @@ from Main import (
     cavity_volumes,
     cycle_positions,
     detect_ed_phase,
+    list_lv_phases,
     list_phases,
     load_phase,
     same_patient,
@@ -103,8 +113,18 @@ RESULT_MODES = (
 )
 
 
-RESULT_COLOURS = {"A": "cornflowerblue", "B": "orange"}  # when both results are drawn
-RV_COLOURS = {"A": "gold", "B": "mediumpurple"}  # right-ventricle surface of each result
+# the four surfaces that can be switched on and off, and the colour of each
+PART_COLOUR_NAMES = {"LV Wall": "red (A) / cyan (B)", "LV Cavity": "green (A) / purple (B)",
+                     "RV Wall": "blue (A) / yellow (B)", "RV Cavity": "orange (A) / pink (B)"}
+SURFACE_PARTS = ("LV Wall", "LV Cavity", "RV Wall", "RV Cavity")
+# eight fixed colours: each patient keeps its own colour for every surface, in every view
+# (overlaid: patient A is the see-through surface, patient B the wire frame, same colours)
+PART_COLOURS = {("LV Wall", "A"): "#e02020", ("LV Cavity", "A"): "#2ca02c",       # red, green
+                ("RV Wall", "A"): "#1f5fd6", ("RV Cavity", "A"): "#ff8c1a",       # blue, orange
+                ("LV Wall", "B"): "#00c8e0", ("LV Cavity", "B"): "#8e44ad",       # cyan, purple
+                ("RV Wall", "B"): "#f2d600", ("RV Cavity", "B"): "#ff5fa8"}       # yellow, pink
+PART_ACTOR = {"LV Wall": "lv_surface", "LV Cavity": "lv_cavity",
+              "RV Wall": "rv_wall", "RV Cavity": "rv_cavity"}
 
 
 SIDE_BY_SIDE_GAP_MM = 10.0  # empty space between the two hearts in the side-by-side view
@@ -747,6 +767,136 @@ def cached(cache, key, loader, limit):
     return value
 
 
+INFO_HEADERS = ("Patient", "Surface", "Phase", "ED reference", "Points", "Triangles", "Non-LV masks")
+DISTANCE_HEADERS = ("Surface", "Mean (mm)", "95th percentile (mm)", "Max (mm)")
+BOX_STYLE = ("border: 1px solid #b98a8a; border-radius: 3px; background: #ffffff; padding: 2px 8px;")
+
+BAR_MIN_WIDTH, BAR_MIN_HEIGHT = 0.015, 0.05  # smallest colour bar, as fractions of the window
+
+
+def bar_zone(rect, x, y, tol_x, tol_y):
+    """Where a point (window fractions, y up) touches the colour bar rect (x, y, width, height):
+    None (not on it), 'move' (the middle) or 'resize:<t|b><l|r>' (near a corner)."""
+    bx, by, bw, bh = rect
+    if not (bx - tol_x <= x <= bx + bw + tol_x and by - tol_y <= y <= by + bh + tol_y):
+        return None
+    horizontal = ("l" if abs(x - bx) < abs(x - (bx + bw)) else "r") \
+        if (x <= bx + tol_x or x >= bx + bw - tol_x) else ""
+    vertical = ("b" if abs(y - by) < abs(y - (by + bh)) else "t") \
+        if (y <= by + tol_y or y >= by + bh - tol_y) else ""
+    return f"resize:{vertical}{horizontal}" if (horizontal and vertical) else "move"
+
+
+def bar_drag(rect, zone, dx, dy):
+    """The colour bar rect after dragging by (dx, dy) window fractions (y up)."""
+    bx, by, bw, bh = rect
+    if zone == "move":
+        return (bx + dx, by + dy, bw, bh)
+    vertical, horizontal = zone[-2], zone[-1]
+    if horizontal == "r":
+        bw = max(bw + dx, BAR_MIN_WIDTH)
+    else:
+        new = max(bw - dx, BAR_MIN_WIDTH)
+        bx, bw = bx + bw - new, new
+    if vertical == "t":
+        bh = max(bh + dy, BAR_MIN_HEIGHT)
+    else:
+        new = max(bh - dy, BAR_MIN_HEIGHT)
+        by, bh = by + bh - new, new
+    return (bx, by, bw, bh)
+
+
+class LegendBar(QWidget):
+    """Colour key of the 3D scene, a fixed strip above the ejection-fraction plot:
+    round colour dots with their names."""
+
+    def __init__(self):
+        super().__init__()
+        self._row = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self._row.setContentsMargins(8, 2, 8, 2)
+        self._row.setSpacing(12)
+        self.setVisible(False)
+
+    def set_entries(self, entries):
+        while self._row.count():
+            item = self._row.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        for name, colour in entries:
+            entry = QWidget()
+            line = QBoxLayout(QBoxLayout.LeftToRight, entry)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(6)
+            dot = QLabel()
+            dot.setFixedSize(14, 14)
+            dot.setStyleSheet(f"background-color: {colour}; border-radius: 7px; "
+                              "border: 1px solid rgba(0, 0, 0, 90);")
+            text = QLabel(name)
+            text.setStyleSheet("background: transparent;")
+            line.addWidget(dot)
+            line.addWidget(text)
+            self._row.addWidget(entry)
+        self._row.addStretch(1)
+        self.setVisible(bool(entries))
+
+
+class ColourScaleDialog(QDialog):
+    """Limits and colour map of the colour bar."""
+
+    COLOUR_MAPS = ("turbo", "coolwarm", "viridis", "plasma", "inferno", "magma", "cividis", "jet",
+                   "rainbow", "seismic", "RdBu_r", "Spectral_r", "hot", "gray")
+
+    def __init__(self, parent, title, limits, cmap, size=(0.05, 0.6)):
+        super().__init__(parent)
+        self.setWindowTitle("Colour scale")
+        layout = QVBoxLayout(self)
+        self.title_edit = QLineEdit(title)  # the label shown next to the colour bar
+        self.low, self.high = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin, value in ((self.low, limits[0]), (self.high, limits[1])):
+            spin.setRange(-1e9, 1e9)
+            spin.setDecimals(3)
+            spin.setValue(float(value))
+        self.bar_width, self.bar_height = QDoubleSpinBox(), QDoubleSpinBox()  # size of the bar, % of the window
+        for spin, value, (low, high) in ((self.bar_width, size[0], (1, 40)), (self.bar_height, size[1], (5, 95))):
+            spin.setRange(low, high)
+            spin.setDecimals(1)
+            spin.setSuffix(" %")
+            spin.setValue(round(float(value) * 100, 1))
+        self.cmap_combo = QComboBox()
+        names = list(self.COLOUR_MAPS)
+        if cmap not in names:
+            names.insert(0, cmap)
+        self.cmap_combo.addItems(names)
+        self.cmap_combo.setCurrentText(cmap)
+        for caption, widget in (("Label", self.title_edit), ("Lower limit", self.low),
+                                ("Upper limit", self.high), ("Bar width", self.bar_width),
+                                ("Bar height", self.bar_height),
+                                ("Colour map", self.cmap_combo)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(caption), 1)
+            row.addWidget(widget, 2)
+            layout.addLayout(row)
+        self.reset_requested = False
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        reset = buttons.addButton("Reset to default", QDialogButtonBox.ResetRole)
+        reset.clicked.connect(self._reset)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _reset(self):
+        self.reset_requested = True
+        self.accept()
+
+    def values(self):
+        lo, hi = float(self.low.value()), float(self.high.value())
+        return (min(lo, hi), max(lo, hi)), self.cmap_combo.currentText(), self.title_edit.text().strip()
+
+    def size(self):
+        """Width and height of the colour bar as fractions of the 3D window."""
+        return self.bar_width.value() / 100.0, self.bar_height.value() / 100.0
+
+
 class ViewerTab(QWidget):
 
     def __init__(self, ctx):
@@ -757,6 +907,7 @@ class ViewerTab(QWidget):
         self.phases_by_result = {key: [] for key in RESULT_KEYS}
         self.references = {}
         self.current_meshes = {}
+        self.current_parts = {}
         self.surface_actors = {}
         self.first_render = True
         self.playing = False
@@ -796,8 +947,18 @@ class ViewerTab(QWidget):
     # --------------------------------------------------------
 
     def init_ui(self, outer):
-        group = QGroupBox("Reconstruction controls")
+        group = QGroupBox("Reconstruction Controls")
+        group.setObjectName("orangeBox")  # orange like the other tabs (see APP_STYLE in Main)
+        group.setProperty("taskBox", True)  # bold title, normal rows
         layout = QVBoxLayout(group)
+        group2 = QGroupBox("Display Options")  # second orange box
+        group2.setObjectName("orangeBox")
+        group2.setProperty("taskBox", True)
+        display = QVBoxLayout(group2)
+        group3 = QGroupBox("Export Options")  # third orange box
+        group3.setObjectName("orangeBox")
+        group3.setProperty("taskBox", True)
+        export = QVBoxLayout(group3)
 
         def combo(items, label):
             layout.addWidget(QLabel(label))
@@ -808,7 +969,7 @@ class ViewerTab(QWidget):
             return box
 
         layout.addWidget(QLabel("Segmentation result:"))
-        self.result_combo = QComboBox()
+        self.result_combo = RichComboBox()  # the words 'overlaid' / 'side by side' are bold dark red
         self.result_combo.addItems([label for label, _ in RESULT_MODES])
         self.result_mode_labels = [label for label, _ in RESULT_MODES]
         self.result_combo.setToolTip(
@@ -816,8 +977,16 @@ class ViewerTab(QWidget):
             "show both in one scene so the models can be compared directly.")
         self.result_combo.currentIndexChanged.connect(self.result_mode_changed)
         layout.addWidget(self.result_combo)
-        self.surface_combo = combo(["Myocardium", "LV cavity", "Outer LV contour"],
-                                   "Surface to display:")
+        layout.addWidget(QLabel("Surfaces to display:"))
+        self.surface_checks = {}
+        for part in SURFACE_PARTS:
+            box = QCheckBox(part)
+            box.setChecked(part == "LV Wall")
+            box.setToolTip(f"Show the {part} surface. Any combination can be on; "
+                           f"colour: {PART_COLOUR_NAMES[part]}.")
+            box.stateChanged.connect(lambda *_: self.render())
+            self.surface_checks[part] = box
+            layout.addWidget(box)
         self.geometry_source_combo = combo(
             ["Actual selected phase", "ED reference", "Displacement-deformed ED"],
             "Geometry source:")
@@ -837,23 +1006,27 @@ class ViewerTab(QWidget):
         self.deformation_scale_spin.valueChanged.connect(lambda *_: self.render())
         layout.addWidget(self.deformation_scale_spin)
 
-        layout.addWidget(QLabel("Cardiac phase:"))
-        self.phase_label = QLabel("-")
-        layout.addWidget(self.phase_label)
-        self.phase_slider = QSlider(Qt.Horizontal)
-        self.phase_slider.setTickPosition(QSlider.TicksBelow)
-        self.phase_slider.valueChanged.connect(self.phase_slider_changed)
-        layout.addWidget(self.phase_slider)
-
-        layout.addWidget(QLabel("Match phases of two patients by:"))
+        self.match_title = QLabel("Match phases by:")
+        display.addWidget(self.match_title)
         self.match_combo = QComboBox()
         for key, label in PHASE_MATCH_MODES:
             self.match_combo.addItem(label, key)
         self.match_combo.setToolTip(
-            "Only used when the two slots hold different patients: the slider follows slot A and "
-            "slot B shows the matching phase. ED/ES landmarks line up end diastole and end systole.")
+            "Used when two results are shown: the slider follows slot A and slot B shows the "
+            "matching phase. ED/ES landmarks line up end diastole and end systole (largest and "
+            "smallest LV cavity), so different heart rates still match; trigger time matches by "
+            "time in the cycle; phase number pairs identical phase numbers.\n"
+            "Greyed out when only one result is shown.")
         self.match_combo.currentIndexChanged.connect(lambda *_: self.render())
-        layout.addWidget(self.match_combo)
+        display.addWidget(self.match_combo)
+
+        display.addWidget(QLabel("Cardiac phase:"))
+        self.phase_label = QLabel("-")
+        display.addWidget(self.phase_label)
+        self.phase_slider = QSlider(Qt.Horizontal)
+        self.phase_slider.setTickPosition(QSlider.TicksBelow)
+        self.phase_slider.valueChanged.connect(self.phase_slider_changed)
+        display.addWidget(self.phase_slider)
 
         layout.addWidget(QLabel("SDF Gaussian smoothing (mm):"))
         self.sdf_spin = QDoubleSpinBox()
@@ -886,49 +1059,47 @@ class ViewerTab(QWidget):
         self.close_ends_check.stateChanged.connect(lambda *_: self.render())
         layout.addWidget(self.close_ends_check)
 
-        self.rv_check = QCheckBox("Show right ventricle (when segmented)")
-        self.rv_check.setChecked(True)
-        self.rv_check.setToolTip(
-            "Adds the right-ventricle surface from the Segment tab (FCN) for the chosen 'Surface to "
-            "display' (wall, cavity or outer contour). It is drawn from the actual phase without "
-            "displacement or strain, and is not exported.")
-        self.rv_check.stateChanged.connect(lambda *_: self.render())
-        layout.addWidget(self.rv_check)
 
         self.ef_check = QCheckBox("Show ejection-fraction plot")
         self.ef_check.setChecked(True)
         self.ef_check.stateChanged.connect(lambda *_: self.ef_panel.setVisible(self.ef_check.isChecked()))
-        layout.addWidget(self.ef_check)
+        display.addWidget(self.ef_check)
 
-        def button(text, slot):
+        def button(text, slot, box=None):
             b = QPushButton(text)
             b.clicked.connect(lambda *_: slot())
-            layout.addWidget(b)
+            (layout if box is None else box).addWidget(b)  # not "box or layout": an empty layout counts as False
             return b
 
         self.update_button = button("Update reconstruction", self.render)
-        self.export_button = button("Export current mesh", self.export_mesh)
-        self.play_button = button("Play cardiac cycle", self.toggle_playback)
-        self.video_export_button = button("Export cardiac cycle as MP4", self.export_video)
-        button("View saved video", self.view_saved_video)
+        button("Reload data from disk", self.refresh)
+        self.export_button = button("Export current mesh", self.export_mesh, export)
+        self.play_button = button("Play cardiac cycle", self.toggle_playback, display)
+        button("Reset camera", self.reset_camera, display)
+        button("Colour scale options", self.edit_colour_scale, display)  # or double-click the colour bar
 
-        layout.addWidget(QLabel("Video frame rate (FPS):"))
+        export.addWidget(QLabel("Video frame rate (FPS):"))
         self.fps_spin = QSpinBox()
         self.fps_spin.setRange(1, 60)
         self.fps_spin.setValue(15)
-        layout.addWidget(self.fps_spin)
-
-        button("Reset camera", self.reset_camera)
-        button("Reload data from disk", self.refresh)
+        export.addWidget(self.fps_spin)
+        self.video_export_button = button("Export cardiac cycle as MP4", self.export_video, export)
+        button("View saved video", self.view_saved_video, export)
 
         self.info_label = QLabel("Open this tab after segmenting (and computing displacement).")
         self.info_label.setWordWrap(True)
         layout.addWidget(self.info_label)
-        layout.addStretch()
+
+        panel = QWidget()  # both orange boxes, one above the other
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.addWidget(group)
+        panel_layout.addWidget(group2)
+        panel_layout.addWidget(group3)
+        panel_layout.addStretch()
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setWidget(group)
+        scroll.setWidget(panel)
         scroll.setMinimumWidth(330)
         scroll.setMaximumWidth(380)
         outer.addWidget(scroll, 1)
@@ -940,6 +1111,20 @@ class ViewerTab(QWidget):
         self.plot_placeholder.setAlignment(Qt.AlignCenter)
         self.plot_placeholder.setWordWrap(True)
         self.plot_area.addWidget(self.plot_placeholder)
+        self.legend_bar = LegendBar()  # colour key: a fixed strip above the ejection-fraction plot
+        self.plot_area.addWidget(self.legend_bar)
+        self.info_box = QGroupBox("Information")  # the changing numbers, as boxes (like the 2D Viewer)
+        self.info_box.setObjectName("orangeBox")
+        self.info_box.setProperty("taskBox", True)
+        info_layout = QVBoxLayout(self.info_box)
+        self.info_table = QGridLayout()
+        self.info_table.setHorizontalSpacing(4)
+        self.info_table.setVerticalSpacing(3)
+        info_layout.addLayout(self.info_table)
+        self.info_box.setVisible(False)
+        self.info_rows, self.distance_rows = [], []
+        self.bar_geometry = {}  # where the user dragged the colour bar: position_x/_y, width, height
+        self.scale_overrides = {}  # colouring -> {'clim': (low, high), 'cmap': name}, set by double click
         self.ef_panel = QWidget()
         ef_layout = QVBoxLayout(self.ef_panel)
         ef_layout.setContentsMargins(0, 0, 0, 0)
@@ -973,8 +1158,28 @@ class ViewerTab(QWidget):
         self.ef_label.setWordWrap(True)
         ef_layout.addWidget(self.ef_label)
         self.ef_panel.setMaximumHeight(330)
-        self.plot_area.addWidget(self.ef_panel)
-        outer.addLayout(self.plot_area, 4)
+        # Below the 3D view: Information and the ejection-fraction plot in a scroll area, with a
+        # draggable splitter so the 3D view can be made bigger.
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.addWidget(self.info_box)
+        lower_layout.addWidget(self.ef_panel)
+        lower_layout.addStretch()
+        self.lower_scroll = QScrollArea()
+        self.lower_scroll.setWidgetResizable(True)
+        self.lower_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.lower_scroll.setWidget(lower)
+        top = QWidget()
+        top.setLayout(self.plot_area)
+        self.plot_area.setContentsMargins(0, 0, 0, 0)
+        self.right_split = QSplitter(Qt.Vertical)
+        self.right_split.addWidget(top)
+        self.right_split.addWidget(self.lower_scroll)
+        self.right_split.setStretchFactor(0, 3)
+        self.right_split.setStretchFactor(1, 1)
+        self.right_split.setSizes([700, 250])
+        outer.addWidget(self.right_split, 4)
 
     def update_mode_labels(self):
         """Show the slot names (Setup tab) in the display-mode list."""
@@ -982,6 +1187,10 @@ class ViewerTab(QWidget):
         labels = (a, b, f"{a} and {b} side by side", f"{a} and {b} overlaid")
         for index, text in enumerate(labels):
             self.result_combo.setItemText(index, text)
+        rich = (name_html(a), name_html(b), f"{name_html(a)} and {name_html(b)} side by side",
+                f"{name_html(a)} and {name_html(b)} overlaid")  # names: bold dark red
+        for index, html in enumerate(rich):
+            self.result_combo.setItemData(index, html, RICH_ROLE)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -996,9 +1205,10 @@ class ViewerTab(QWidget):
             print("Creating 3D view...", flush=True)
             plotter = QtInteractor(self)
             plotter.set_background("white")
+            plotter.interactor.installEventFilter(self)  # double click on the colour bar
             plotter.add_axes()
-            plotter.show_grid(xlabel="Patient X (mm)", ylabel="Patient Y (mm)",
-                              zlabel="Patient Z (mm)")
+            plotter.show_grid(xtitle="Patient X (mm)", ytitle="Patient Y (mm)",
+                              ztitle="Patient Z (mm)")
             self.plot_area.removeWidget(self.plot_placeholder)
             self.plot_placeholder.deleteLater()
             self.plot_area.insertWidget(0, plotter.interactor, 1)  # above the ejection-fraction plot
@@ -1040,6 +1250,9 @@ class ViewerTab(QWidget):
             if not phases:
                 raise ValueError(f"Slot {result} ({slot_name(self.ctx, result)}) has no segmented phases.")
             folder = self._folder(result)
+            if not list_lv_phases(folder):  # right ventricle only: there is no LV volume to detect ED
+                self.references[result] = phases[0]
+                return phases[0]
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 reference = stored_reference_phase(folder, phases)
@@ -1059,7 +1272,7 @@ class ViewerTab(QWidget):
 
     def _phase_of(self, result, phase):
         """Phase of `result` shown while the slider is on `phase` (slot A's phase for two patients)."""
-        if result == "A" or not self._different() or len(self.active_results()) < 2:
+        if result == "A" or len(self.active_results()) < 2:
             return phase
         return self.matcher.partner(self.match_combo.currentData(), phase,
                                     self.phases_by_result["A"], self.phases_by_result["B"])
@@ -1112,12 +1325,19 @@ class ViewerTab(QWidget):
             raise ValueError(f"Expected displacement array (z,y,x,3), got {field.shape}")
         return {"field": field, "spacing": spacing, "direction": direction, "origin": origin}
 
+    @staticmethod
+    def _heart_mask(phase):
+        """Voxels that mark where the heart is: the LV, or the RV when the result has no LV."""
+        if phase["outer"].any() or phase.get("rv") is None:
+            return phase["outer"]
+        return phase["rv"]["outer"]
+
     def _side_by_side_shift(self):
         """Sideways offset (mm, patient x) that puts B just beside A, the same for every phase."""
         lows, highs = [], []
         for result in ("A", "B"):
             phase = self._phase(result, self._reference(result))
-            xs = phase["x"][phase["outer"]]
+            xs = phase["x"][self._heart_mask(phase)]
             if xs.size == 0:
                 xs = phase["x"]
             lows.append(float(np.min(xs)))
@@ -1127,7 +1347,7 @@ class ViewerTab(QWidget):
     def _centroid(self, result):
         """Centre (patient mm) of a result's outer LV at its ED reference phase."""
         phase = self._phase(result, self._reference(result))
-        mask = phase["outer"]
+        mask = self._heart_mask(phase)
         if not mask.any():
             mask = np.ones_like(mask)
         return np.array([float(np.mean(phase[k][mask])) for k in ("x", "y", "z")])
@@ -1148,7 +1368,8 @@ class ViewerTab(QWidget):
         extent = {}
         for result in ("A", "B"):
             phase = self._phase(result, self._reference(result))
-            xs = phase["x"][phase["outer"]] if phase["outer"].any() else phase["x"]
+            mask = self._heart_mask(phase)
+            xs = phase["x"][mask] if mask.any() else phase["x"]
             extent[result] = (float(np.min(xs)), float(np.max(xs)))
         # after alignment B is centred on A; push it right until the hearts are a gap apart
         half_b = 0.5 * (extent["B"][1] - extent["B"][0])
@@ -1162,6 +1383,7 @@ class ViewerTab(QWidget):
                 self.plotter.remove_actor(actor, reset_camera=False, render=False)
         self.surface_actors = {}
         self.current_meshes = {}
+        self.current_parts = {}
 
     def compute_phases(self, wanted=None):
         """Phases shown for the chosen display mode; returns False when nothing can be drawn."""
@@ -1173,9 +1395,13 @@ class ViewerTab(QWidget):
             self.phases = [] if empty else shared_phases(
                 {r: self.phases_by_result[r] for r in results})
         if hasattr(self.match_combo, "setEnabled"):
-            self.match_combo.setEnabled(len(results) == 2 and self._different())
+            self.match_combo.setEnabled(len(results) == 2)  # also for two models on one patient
+            if hasattr(self, "match_title") and hasattr(self.match_title, "setEnabled"):
+                self.match_title.setEnabled(len(results) == 2)
         if not self.phases:
             self.clear_surfaces()
+            self.info_rows, self.distance_rows = [], []
+            self.show_info_tables()
             self.phase_slider.setEnabled(False)
             if empty:
                 text = (f"Slot {', '.join(empty)} has no segmented phases. Run Segment "
@@ -1310,22 +1536,25 @@ class ViewerTab(QWidget):
         self.ef_label.setText("\n".join(lines))
         self._sync_ef_slider()
 
-    def select_mask(self, phase_data):
-        selection = self.surface_combo.currentText()
-        if selection == "Myocardium":
+    def selected_surfaces(self):
+        """The ticked surfaces, in a fixed order."""
+        return [part for part in SURFACE_PARTS if self.surface_checks[part].isChecked()]
+
+    def select_mask(self, phase_data, selection="LV Wall"):
+        if selection == "LV Wall":
             return phase_data["myocardium"]
-        if selection == "LV cavity":
+        if selection == "LV Cavity":
             return phase_data["inner"]
         return phase_data["outer"]
 
-    def _build_surface(self, result, phase, geometry_source, colouring):
+    def _build_surface(self, result, phase, geometry_source, colouring, part="LV Wall"):
         """Mesh of one result for the selected phase, with displacement/strain scalars."""
         reference = self._reference(result)
         strain_mode = colouring in STRAIN_KEYS
         geometry_phase = phase if geometry_source == "Actual selected phase" else reference
         phase_data = self._phase(result, geometry_phase)
         mesh, spacing = reconstruct_sdf_mesh(
-            mask=self.select_mask(phase_data),
+            mask=self.select_mask(phase_data, part),
             x=phase_data["x"], y=phase_data["y"], z=phase_data["z"],
             smoothing_mm=self.sdf_spin.value(),
             mesh_iterations=self.iteration_spin.value(),
@@ -1385,30 +1614,169 @@ class ViewerTab(QWidget):
         limit = float(DISPLACEMENT_CLIM_MM[1])
         return (-limit, limit), "coolwarm", f"ED-to-phase {colouring} (mm)"
 
-    def _add_surface(self, result, surface, results, mode, selected_surface, colouring, show_bar):
+    def _remember_bar(self):
+        """Keep the place and size the colour bar was dragged to, for the next redraw."""
+        if getattr(self, "_keep_bar_geometry", False):
+            self._keep_bar_geometry = False
+            return
+        try:
+            bars = list(self.plotter.scalar_bars.values())
+            if bars:
+                (x, y), width, height = bars[0].GetPosition(), bars[0].GetWidth(), bars[0].GetHeight()
+                self.bar_geometry = {"position_x": float(x), "position_y": float(y),
+                                     "width": float(width), "height": float(height)}
+        except Exception:  # noqa: BLE001 - keeping the default place is fine
+            pass
+
+    def scale_settings(self, colouring, scalar_name):
+        """colour_settings() with the limits / colour map the user typed after a double click."""
+        clim, cmap, title = self.colour_settings(colouring, scalar_name)
+        custom = getattr(self, "scale_overrides", {}).get(colouring, {})
+        return custom.get("clim", clim), custom.get("cmap", cmap), custom.get("title") or title
+
+    def _bars(self):
+        try:
+            return list(self.plotter.scalar_bars.values())
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _bar_rect(self):
+        """(x, y, width, height) of the colour bar as fractions of the 3D window, or None."""
+        for bar in self._bars():
+            try:
+                (bx, by), bw, bh = bar.GetPosition(), bar.GetWidth(), bar.GetHeight()
+                return float(bx), float(by), float(bw), float(bh)
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _set_bar(self, rect):
+        """Put the colour bar at rect (kept inside the window) and remember it for redraws."""
+        bx, by, bw, bh = rect
+        bw, bh = min(bw, 1.0), min(bh, 1.0)
+        bx, by = min(max(bx, 0.0), 1.0 - bw), min(max(by, 0.0), 1.0 - bh)
+        for bar in self._bars():
+            try:
+                bar.SetPosition(bx, by)
+                bar.SetWidth(bw)
+                bar.SetHeight(bh)
+            except Exception:  # noqa: BLE001
+                pass
+        self.bar_geometry = {"position_x": bx, "position_y": by, "width": bw, "height": bh}
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def _apply_bar_geometry(self):
+        """After a redraw: put the new colour bar where the user left the old one."""
+        g = getattr(self, "bar_geometry", {})
+        if g and "position_x" in g:
+            self._set_bar((g["position_x"], g["position_y"], g["width"], g["height"]))
+        elif g:  # only a size was typed: keep the default place
+            rect = self._bar_rect()
+            if rect:
+                self._set_bar((rect[0], rect[1], g["width"], g["height"]))
+
+    def _zone_at(self, pos):
+        widget = self.plotter.interactor
+        width, height = widget.width(), widget.height()
+        rect = self._bar_rect()
+        if not (width and height and rect):
+            return None
+        return bar_zone(rect, pos.x() / width, 1.0 - pos.y() / height, 10.0 / width, 10.0 / height)
+
+    CURSORS = {"move": Qt.SizeAllCursor, "resize:tr": Qt.SizeBDiagCursor,
+               "resize:bl": Qt.SizeBDiagCursor, "resize:tl": Qt.SizeFDiagCursor,
+               "resize:br": Qt.SizeFDiagCursor}
+
+    def eventFilter(self, obj, event):
+        """Colour bar: drag the middle to move it, drag a corner to resize it, double-click for
+        limits, colour map, label and size."""
+        plotter = getattr(self, "plotter", None)
+        if plotter is None or obj is not plotter.interactor:
+            return super().eventFilter(obj, event)
+        kind = event.type()
+        drag = getattr(self, "_bar_drag", None)
+        if kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton \
+                and self._zone_at(event.pos()):
+            self.edit_colour_scale()
+            return True
+        if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            zone = self._zone_at(event.pos())
+            if zone:
+                self._bar_drag = (zone, self._bar_rect(), event.pos())
+                return True
+        elif kind == QEvent.MouseMove:
+            if drag:
+                zone, rect, start = drag
+                width, height = plotter.interactor.width(), plotter.interactor.height()
+                self._set_bar(bar_drag(rect, zone, (event.pos().x() - start.x()) / width,
+                                       -(event.pos().y() - start.y()) / height))
+                return True
+            zone = self._zone_at(event.pos())
+            if zone:
+                plotter.interactor.setCursor(self.CURSORS.get(zone, Qt.SizeAllCursor))
+            else:
+                plotter.interactor.unsetCursor()
+        elif kind == QEvent.MouseButtonRelease and drag:
+            self._bar_drag = None
+            return True
+        return super().eventFilter(obj, event)
+
+    def edit_colour_scale(self):
+        """Window for the limits and colour map of the current colouring."""
+        colouring = self.colouring_combo.currentText()
+        if colouring == "Uniform":
+            QMessageBox.information(self, "Colour scale",
+                                    "Choose a surface colouring (displacement, strain or distance) "
+                                    "first: only those have a colour bar.")
+            return
+        scalar = {**DISPLACEMENT_KEYS, **STRAIN_KEYS}.get(colouring, DISTANCE_SCALAR)
+        clim, cmap, title = self.scale_settings(colouring, scalar)
+        self._remember_bar()
+        size = (self.bar_geometry.get("width", 0.05), self.bar_geometry.get("height", 0.6))
+        dialog = ColourScaleDialog(self, title, clim, cmap, size)
+        if not dialog.exec_():
+            return
+        if dialog.reset_requested:
+            self.scale_overrides.pop(colouring, None)
+            self.bar_geometry = {}  # back to the default place and size
+        else:
+            width, height = dialog.size()
+            self.bar_geometry = {**self.bar_geometry, "width": width, "height": height}
+            limits, name, label = dialog.values()
+            self.scale_overrides[colouring] = {"clim": limits, "cmap": name, "title": label}
+        self._keep_bar_geometry = True  # the typed size must not be overwritten by the old bar
+        self.render()
+
+    def _add_surface(self, result, surface, results, mode, part, colouring, show_bar, thin=False):
+        """One LV surface (part: 'LV Wall' or 'LV Cavity'). thin: draw it see-through so a surface
+        inside it (the cavity within the wall) can be seen."""
         mesh, scalar = surface["mesh"], surface["scalar"]
         both = len(results) == 2
-        name = f"lv_surface_{result}"
+        name = f"{PART_ACTOR[part]}_{result}"
+        colour = PART_COLOURS[(part, result)]
         if both and mode == MODE_OVERLAID and result == "B":
-            # B as a wire frame over the translucent A surface
-            return self.plotter.add_mesh(mesh, color=RESULT_COLOURS["B"], style="wireframe",
+            # B as a wire frame over the see-through A surface
+            return self.plotter.add_mesh(mesh, color=colour, style="wireframe",
                                          line_width=1.5, name=name)
-        opacity = 0.4 if (both and mode == MODE_OVERLAID) else 1.0
+        opacity = 0.4 if (both and mode == MODE_OVERLAID) else (0.5 if thin else 1.0)
         look = dict(smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
                     specular=0.4, specular_power=30, name=name)
         if scalar is None:
-            colour = RESULT_COLOURS[result] if both else {
-                "Myocardium": "salmon", "LV cavity": "mediumseagreen",
-                "Outer LV contour": "cornflowerblue"}.get(selected_surface, "salmon")
             return self.plotter.add_mesh(mesh, color=colour, opacity=opacity, **look)
-        clim, cmap, title = self.colour_settings(colouring, scalar)
-        return self.plotter.add_mesh(
+        clim, cmap, title = self.scale_settings(colouring, scalar)
+        actor = self.plotter.add_mesh(
             mesh, scalars=scalar, cmap=cmap, clim=clim, show_scalar_bar=show_bar,
             scalar_bar_args={"title": title, "vertical": True}, opacity=opacity, **look)
+        if show_bar:
+            self._apply_bar_geometry()  # where the user left the colour bar, or the size typed
+        return actor
 
-    def _add_rv_surfaces(self, results, shown, mode, selected_surface, geometry_source, offset):
-        """Right-ventricle surface of every shown result that has one. Returns info lines."""
-        if getattr(self, "rv_check", None) is None or not self.rv_check.isChecked():
+    def _add_rv_surfaces(self, results, shown, mode, rv_parts, geometry_source, offset, thin=False):
+        """Right-ventricle surfaces (rv_parts: 'RV Wall' and/or 'RV Cavity') of every shown result
+        that has one. Returns info lines."""
+        self.rv_rows = []
+        if not rv_parts:  # only the LV surfaces are ticked
             return []
         if geometry_source == "Displacement-deformed ED":
             return ["Right ventricle: not shown (displacement is computed for the LV only)"]
@@ -1423,38 +1791,124 @@ class ViewerTab(QWidget):
             if rv is None:
                 lines.append(f"{name}: no right-ventricle result (Segment tab, FCN)")
                 continue
-            mask = {"Myocardium": rv["wall"], "LV cavity": rv["inner"]}.get(selected_surface,
-                                                                              rv["outer"])
-            if not mask.any():
-                lines.append(f"{name}: no right-ventricle {'wall' if selected_surface == 'Myocardium' and rv['inner'].any() else 'mask'}"
-                             f" in phase {phase:02d}" + (" (this model labels the RV cavity only)"
-                             if selected_surface == "Myocardium" and rv["inner"].any() else ""))
-                continue
-            try:
-                mesh, _ = reconstruct_sdf_mesh(
-                    mask=mask, x=data["x"], y=data["y"], z=data["z"],
-                    smoothing_mm=self.sdf_spin.value(),
-                    mesh_iterations=self.iteration_spin.value(),
-                    relaxation=self.relax_spin.value(),
-                    close_ends=self.close_ends_check.isChecked())
-            except Exception as error:  # noqa: BLE001 - the LV view must still render
-                lines.append(f"{name}: right ventricle could not be meshed: {error}")
-                continue
-            if result == "B" and offset is not None and np.any(offset):
-                mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
-            colour = RV_COLOURS[result] if both else "gold"
-            key = f"rv_{result}"
-            if both and mode == MODE_OVERLAID and result == "B":
-                actor = self.plotter.add_mesh(mesh, color=colour, style="wireframe",
-                                              line_width=1.5, name=key)
-            else:
-                actor = self.plotter.add_mesh(
-                    mesh, color=colour, opacity=0.4 if (both and mode == MODE_OVERLAID) else 1.0,
-                    smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
-                    specular=0.4, specular_power=30, name=key)
-            self.surface_actors[key] = actor
-            lines.append(f"{name}: right ventricle {mesh.n_points:,} points, phase {phase:02d}")
+            for part in rv_parts:
+                wall_wanted = part == "RV Wall"
+                mask = rv["wall"] if wall_wanted else rv["inner"]
+                if not mask.any():
+                    cavity_only = wall_wanted and rv["inner"].any()
+                    lines.append(f"{name}: no {part}"
+                                 f" in phase {phase:02d}" + (" (this model labels the RV cavity only)"
+                                 if cavity_only else ""))
+                    continue
+                try:
+                    mesh, _ = reconstruct_sdf_mesh(
+                        mask=mask, x=data["x"], y=data["y"], z=data["z"],
+                        smoothing_mm=self.sdf_spin.value(),
+                        mesh_iterations=self.iteration_spin.value(),
+                        relaxation=self.relax_spin.value(),
+                        close_ends=self.close_ends_check.isChecked())
+                except Exception as error:  # noqa: BLE001 - the LV view must still render
+                    lines.append(f"{name}: {part} could not be meshed: {error}")
+                    continue
+                if result == "B" and offset is not None and np.any(offset):
+                    mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
+                colour = PART_COLOURS[(part, result)]
+                key = f"{PART_ACTOR[part]}_{result}"
+                if both and mode == MODE_OVERLAID and result == "B":
+                    actor = self.plotter.add_mesh(mesh, color=colour, style="wireframe",
+                                                  line_width=1.5, name=key)
+                else:
+                    opacity = 0.4 if (both and mode == MODE_OVERLAID) else \
+                        (0.5 if (thin and wall_wanted) else 1.0)
+                    actor = self.plotter.add_mesh(
+                        mesh, color=colour, opacity=opacity,
+                        smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
+                        specular=0.4, specular_power=30, name=key)
+                self.surface_actors[key] = actor
+                self.rv_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
+                                     f"{phase:02d}", "-", f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
         return lines
+
+    def fit_grid(self):
+        """Draw the axis grid tightly around the surfaces on show (not around the whole scene)."""
+        if self.plotter is None or not hasattr(self.plotter, "show_grid"):
+            return
+        boxes = [actor.GetBounds() for actor in self.surface_actors.values() if hasattr(actor, "GetBounds")]
+        if not boxes:
+            return
+        bounds = (min(b[0] for b in boxes), max(b[1] for b in boxes),
+                  min(b[2] for b in boxes), max(b[3] for b in boxes),
+                  min(b[4] for b in boxes), max(b[5] for b in boxes))
+        try:
+            self.plotter.show_grid(bounds=bounds, xtitle="Patient X (mm)", ytitle="Patient Y (mm)",
+                                   ztitle="Patient Z (mm)", n_xlabels=4, n_ylabels=4, n_zlabels=4)
+        except Exception as error:  # noqa: BLE001 - the grid must never stop the 3D view
+            print("Grid not fitted:", error)
+
+    HEAD_TIPS = {
+        "Mean (mm)": "Average distance between the two surfaces.",
+        "95th percentile (mm)": "95% of the surface points are closer than this; the worst 5% are ignored.",
+        "Max (mm)": "The single largest distance between the two surfaces.",
+    }
+
+    @staticmethod
+    def _fill_grid(grid, blocks):
+        """One grid for everything so the columns line up. blocks = [(headers, rows, first_column, text_columns)]
+        where first_column is the grid column the block's first header sits in."""
+        while grid.count():
+            item = grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        row = 0
+        for headers, rows, start, text_columns in blocks:
+            if not rows:
+                continue
+            for offset, head in enumerate(headers):
+                label = QLabel(head)
+                label.setAlignment(Qt.AlignCenter)
+                label.setStyleSheet("font-weight: bold;")
+                label.setToolTip(ViewerTab.HEAD_TIPS.get(head, ""))
+                grid.addWidget(label, row, start + offset)
+            row += 1
+            for values in rows:
+                for offset, value in enumerate(values):
+                    column = start + offset
+                    label = QLabel(str(value))
+                    label.setStyleSheet(BOX_STYLE)
+                    label.setMinimumWidth(70)
+                    label.setAlignment(Qt.AlignCenter)
+                    grid.addWidget(label, row, column)
+                row += 1
+            row += 1  # blank line between blocks
+        for column in range(len(INFO_HEADERS)):
+            grid.setColumnStretch(column, 1)
+
+    def show_info_tables(self):
+        """Redraw the Information box from self.info_rows and self.distance_rows."""
+        if getattr(self, "info_box", None) is None:
+            return
+        # Distance block: Surface sits under the Surface column, the three numbers under Phase..
+        self._fill_grid(self.info_table, [
+            (INFO_HEADERS, self.info_rows, 0, (0, 1, 2)),
+            (DISTANCE_HEADERS, self.distance_rows, 1, (0,))])
+        self.info_box.setVisible(bool(self.info_rows or self.distance_rows))
+
+    def update_legend(self, surfaces, results=(), mode=0):
+        """Colour key under the 3D scene for the surfaces on show (an LV surface coloured by a
+        measurement is explained by its colour bar instead). Two patients: one entry each."""
+        bar = getattr(self, "legend_bar", None)
+        if bar is None:
+            return
+        entries = []
+        for part in SURFACE_PARTS:
+            drawn = [r for r in results if f"{PART_ACTOR[part]}_{r}" in self.surface_actors]
+            measured = any(surface["scalar"] for (r, p), surface in surfaces.items() if p == part)
+            if measured:
+                continue
+            for result in drawn:
+                label = f"{part} ({slot_name(self.ctx, result)})" if len(results) == 2 else part
+                entries.append((label, PART_COLOURS[(part, result)]))
+        bar.set_entries(entries)
 
     def render(self, silent=False):
         """Build and display the mesh(es). Returns True on success."""
@@ -1472,7 +1926,9 @@ class ViewerTab(QWidget):
             mode = self.result_combo.currentIndex()
             geometry_source = self.geometry_source_combo.currentText()
             colouring = self.colouring_combo.currentText()
-            selected_surface = self.surface_combo.currentText()
+            parts = self.selected_surfaces()
+            lv_parts = [p for p in parts if p.startswith("LV")]
+            rv_parts = [p for p in parts if p.startswith("RV")]
             if colouring == DISTANCE_KEY and len(results) < 2:
                 raise ValueError("Colouring by the distance between results needs both slots: "
                                  "choose 'A and B side by side' or 'A and B overlaid'.")
@@ -1481,49 +1937,66 @@ class ViewerTab(QWidget):
                                  "The two slots hold different patients (Setup tab).")
 
             shown = {result: self._phase_of(result, phase) for result in results}
-            surfaces = {result: self._build_surface(result, shown[result], geometry_source, colouring)
-                        for result in results}
+            # a result that holds only the right ventricle has no LV surface (the RV is added below)
+            lv_capable = [r for r in results if self._phase(r, shown[r]).get("has_lv", True)]
+            lv_results = lv_capable if lv_parts else []
+            surfaces = {(result, part): self._build_surface(result, shown[result], geometry_source,
+                                                            colouring, part)
+                        for part in lv_parts for result in lv_results}
 
             # Surface distance between the two results (vertex to nearest vertex of the other).
-            distance_text = ""
-            if len(results) == 2 and same_patient(self.ctx):
-                mesh_a, mesh_b = surfaces["A"]["mesh"], surfaces["B"]["mesh"]
-                d_ab = cKDTree(np.asarray(mesh_b.points)).query(np.asarray(mesh_a.points))[0]
-                d_ba = cKDTree(np.asarray(mesh_a.points)).query(np.asarray(mesh_b.points))[0]
-                both_distances = np.concatenate([d_ab, d_ba])
-                distance_text = (f"\nSurface distance A<->B: mean {both_distances.mean():.2f} mm, "
-                                 f"95th percentile {np.percentile(both_distances, 95):.2f} mm, "
-                                 f"max {both_distances.max():.2f} mm")
-                if colouring == DISTANCE_KEY:
-                    mesh_a[DISTANCE_SCALAR] = d_ab.astype(np.float32)
-                    mesh_b[DISTANCE_SCALAR] = d_ba.astype(np.float32)
-                    surfaces["A"]["scalar"] = surfaces["B"]["scalar"] = DISTANCE_SCALAR
+            distance_text, distance_rows = "", []
+            if len(lv_results) == 2 and same_patient(self.ctx):
+                for part in lv_parts:
+                    mesh_a, mesh_b = surfaces[("A", part)]["mesh"], surfaces[("B", part)]["mesh"]
+                    d_ab = cKDTree(np.asarray(mesh_b.points)).query(np.asarray(mesh_a.points))[0]
+                    d_ba = cKDTree(np.asarray(mesh_a.points)).query(np.asarray(mesh_b.points))[0]
+                    both_distances = np.concatenate([d_ab, d_ba])
+                    distance_rows.append((part, f"{both_distances.mean():.2f}",
+                                          f"{np.percentile(both_distances, 95):.2f}",
+                                          f"{both_distances.max():.2f}"))
+                    if colouring == DISTANCE_KEY:
+                        mesh_a[DISTANCE_SCALAR] = d_ab.astype(np.float32)
+                        mesh_b[DISTANCE_SCALAR] = d_ba.astype(np.float32)
+                        surfaces[("A", part)]["scalar"] = surfaces[("B", part)]["scalar"] = DISTANCE_SCALAR
 
+            self._remember_bar()
             self.clear_surfaces()
-            self.current_meshes = {r: s["mesh"].copy() for r, s in surfaces.items()}  # true position
+            # export copies at the true position; the first LV surface keeps the plain result key
+            self.current_meshes, self.current_parts = {}, {}
+            for (r, part), surface in surfaces.items():
+                key = r if part == lv_parts[0] else f"{r}:{part}"
+                self.current_meshes[key] = surface["mesh"].copy()
+                self.current_parts[key] = part
 
             offset = None
             if len(results) == 2:
                 # One fixed offset for every phase, so B only moves when its segmentation does.
                 offset = self._display_offset(mode)
                 if np.any(offset):
-                    surfaces["B"]["mesh"].points = (np.asarray(surfaces["B"]["mesh"].points).copy()
-                                                    + offset)
+                    for (r, part), surface in surfaces.items():
+                        if r == "B":
+                            surface["mesh"].points = (np.asarray(surface["mesh"].points).copy() + offset)
 
-            for index, result in enumerate(results):
-                self.surface_actors[result] = self._add_surface(
-                    result, surfaces[result], results, mode, selected_surface, colouring,
-                    show_bar=(index == 0))
+            thin_lv = "LV Wall" in lv_parts and "LV Cavity" in lv_parts
+            for index, ((result, part), surface) in enumerate(surfaces.items()):
+                self.surface_actors[f"{PART_ACTOR[part]}_{result}"] = self._add_surface(
+                    result, surface, results, mode, part, colouring, show_bar=(index == 0),
+                    thin=thin_lv and part == "LV Wall")
 
-            rv_lines = self._add_rv_surfaces(results, shown, mode, selected_surface,
-                                             geometry_source, offset)
+            rv_lines = self._add_rv_surfaces(results, shown, mode, rv_parts, geometry_source, offset,
+                                             thin="RV Wall" in rv_parts and "RV Cavity" in rv_parts)
+
+            self.update_legend(surfaces, results, mode)
+            self.fit_grid()
 
             if self.first_render:
                 self.plotter.reset_camera()
                 self.first_render = False
             self.plotter.render()
 
-            references = ", ".join(f"{r} {surfaces[r]['reference']:02d}" for r in results)
+            references = ", ".join(f"{r} {surfaces[(r, lv_parts[0])]['reference']:02d}"
+                                   for r in lv_results) or "none (no LV)"
             pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)"
                     if len(results) == 2 and shown["A"] != shown["B"] else f"Phase {phase:02d}")
             self.phase_label.setText(f"{pair}  |  ED reference: {references}")
@@ -1532,47 +2005,58 @@ class ViewerTab(QWidget):
             strain_mode = colouring in STRAIN_KEYS
             names = {r: slot_name(self.ctx, r) for r in results}
             lines = [f"Open ends: {'closed with flat caps' if self.close_ends_check.isChecked() else 'left open'}",
-                     (f"Selected phase: {phase:02d}" if len(results) < 2 or shown["A"] == shown["B"]
-                      else f"Matched phases: {slot_name(self.ctx, 'A')} {shown['A']:02d} = "
-                           f"{slot_name(self.ctx, 'B')} {shown['B']:02d}"),
-                     f"ED reference: {references}",
                      f"Display: {RESULT_MODES[mode][0]}",
                      f"Geometry source: {geometry_source}",
-                     f"Surface: {selected_surface}",
+                     "Surfaces: " + (", ".join(parts) if parts else "none ticked"),
                      f"Colouring: {colouring}"]
             if strain_mode:
                 lines.append("Strain measure: Green-Lagrange; " + (
                     "anatomical components use ED LV centreline" if anatomical
                     else "components use patient axes"))
+            info_rows = []
+            if not parts:
+                lines.append("No surface is ticked: tick LV Wall, LV Cavity, RV Wall or RV Cavity.")
             for result in results:
-                surface = surfaces[result]
-                stray_voxels = int(np.sum(self._phase(result, surface["geometry_phase"])["stray"]))
+                if result not in lv_capable:
+                    lines.append(f"{slot_name(self.ctx, result)}: no left-ventricle result "
+                                 "(right ventricle only)")
+                    continue
+                if result not in lv_results:
+                    continue
+                first = surfaces[(result, lv_parts[0])]
+                stray_voxels = int(np.sum(self._phase(result, first["geometry_phase"])["stray"]))
                 name = slot_name(self.ctx, result)
-                lines.append((f"{name}: non-LV masks left out: {stray_voxels:,} voxels"
-                              if stray_voxels else f"{name}: no non-LV masks"))
-                lines.append(f"{name}: {surface['mesh'].n_points:,} points, "
-                             f"{surface['mesh'].n_cells:,} triangles, geometry phase "
-                             f"{surface['geometry_phase']:02d}, voxel spacing (mm) "
-                             f"{tuple(round(v, 3) for v in surface['spacing'])}")
+                lines.append(f"{name}: voxel spacing (mm) "
+                             f"{tuple(round(v, 3) for v in first['spacing'])}")
+                for part in lv_parts:
+                    surface = surfaces[(result, part)]
+                    info_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
+                                      f"{shown[result]:02d}", f"{surface['reference']:02d}",
+                                      f"{surface['mesh'].n_points:,}", f"{surface['mesh'].n_cells:,}",
+                                      f"{stray_voxels:,} voxels" if stray_voxels else "none"))
             if len(results) == 2:
                 different = not same_patient(self.ctx)
                 lines.append({MODE_SIDE_BY_SIDE: f"{slot_name(self.ctx, 'B')} is shifted for display "
                                                  f"(axis labels belong to {slot_name(self.ctx, 'A')})"
                                                  + ("; the two patients are placed beside each other."
                                                     if different else "."),
-                              MODE_OVERLAID: f"{slot_name(self.ctx, 'A')}: translucent blue surface, "
-                                             f"{slot_name(self.ctx, 'B')}: orange wire frame"
+                              MODE_OVERLAID: f"{slot_name(self.ctx, 'A')}: translucent surfaces, "
+                                             f"{slot_name(self.ctx, 'B')}: wire frame"
                                              + (" (LV centres placed on top of each other; "
                                                 "different patients)." if different else ".")
                               }.get(mode, ""))
-                if different:
-                    lines.append("Different patients: phases are matched by phase number, not by "
-                                 "time in the cardiac cycle.")
+                lines.append("Phases matched by: " + self.match_combo.currentText())
             lines.extend(rv_lines)
             if geometry_source == "Displacement-deformed ED":
                 lines.append(f"Deformation scale: {self.deformation_scale_spin.value():.2f}x")
-            self.info_label.setText("\n".join(line for line in lines if line) + distance_text)
-            self.update_ef_plot(results, shown)
+            self.info_label.setText("\n".join(line for line in lines if line))
+            rows = sorted([*info_rows, *self.rv_rows], key=lambda row: (row[0], row[1]))
+            self.info_rows = [row[2:] for row in rows]
+            self.distance_rows = distance_rows
+            self.show_info_tables()
+            self.update_ef_plot(lv_capable, shown)
+            if not lv_capable:
+                self.ef_label.setText("Ejection fraction needs a left-ventricle result.")
             success = True
 
         except Exception as error:  # noqa: BLE001
@@ -1598,11 +2082,13 @@ class ViewerTab(QWidget):
             return
         tag = lambda box: box.currentText().lower().replace(" ", "_").replace("-", "_")  # noqa: E731
         saved = []
-        for result, mesh in self.current_meshes.items():
+        for key, mesh in self.current_meshes.items():
+            result = str(key)[0]
+            part = self.current_parts.get(key, "LV Wall")
             mesh_dir = Path(self._folder(result)) / "SDF_Meshes"
             mesh_dir.mkdir(parents=True, exist_ok=True)
             output_file = mesh_dir / (f"Phase_{self._phase_of(result, self.current_phase):02d}_Result_{result}_"
-                                      f"{tag(self.surface_combo)}_{tag(self.geometry_source_combo)}_"
+                                      f"{part.lower().replace(' ', '_')}_{tag(self.geometry_source_combo)}_"
                                       f"{tag(self.colouring_combo)}_SDF.vtp")
             mesh.save(str(output_file))
             saved.append(str(output_file))

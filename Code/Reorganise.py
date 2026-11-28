@@ -16,10 +16,19 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
+from html import escape
+
+from PyQt5.QtCore import QRectF, Qt
+from PyQt5.QtGui import QPalette, QTextDocument
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
     QMessageBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStyleOptionViewItem,
+    QStylePainter,
 )
 
 # shared code: Main registers itself under this name when run as a script
@@ -240,26 +249,126 @@ def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
 
 
 # ============================================================
+# COMBO BOX WITH A COLOURED WORD (the "and" between the patient names is red)
+# ============================================================
+
+AND_COLOUR = "#8b0000"
+RICH_ROLE = 257  # Qt.UserRole + 1: item data holding the item text as HTML
+
+
+def name_html(name):
+    """A patient name inside a drop-down item: bold, dark red (the <b> colour is set when drawing,
+    so greyed-out and highlighted items stay readable)."""
+    return f"<b>{escape(name)}</b>"
+
+
+def _document(html, colour, width=-1, name_colour=None):
+    document = QTextDocument()
+    document.setDefaultStyleSheet(f"body {{ color: {colour}; }} b {{ color: {name_colour or colour}; }}")
+    document.setHtml(f"<body>{html}</body>")
+    document.setDocumentMargin(0)
+    if width > 0:
+        document.setTextWidth(width)
+    return document
+
+
+class RichItemDelegate(QStyledItemDelegate):
+    """Draws the drop-down list items from their HTML (RICH_ROLE) so one word can have its own colour."""
+
+    def paint(self, painter, option, index):
+        html = index.data(RICH_ROLE)
+        if not html:
+            return super().paint(painter, option, index)
+        item = QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        item.text = ""
+        widget = option.widget
+        style = widget.style() if widget is not None else None
+        if style is not None:
+            style.drawControl(QStyle.CE_ItemViewItem, item, painter, widget)  # background, highlight
+        selected = bool(option.state & QStyle.State_Selected)
+        if selected:
+            colour = option.palette.color(QPalette.HighlightedText).name()
+        elif not (option.state & QStyle.State_Enabled):  # greyed-out option
+            colour = option.palette.color(QPalette.Disabled, QPalette.Text).name()
+        else:
+            colour = option.palette.color(QPalette.Text).name()
+        usable = bool(option.state & QStyle.State_Enabled) and not selected
+        document = _document(html, colour, name_colour=AND_COLOUR if usable else colour)
+        painter.save()
+        painter.translate(option.rect.left() + 6,
+                          option.rect.top() + (option.rect.height() - document.size().height()) / 2)
+        document.drawContents(painter)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        html = index.data(RICH_ROLE)
+        if html:
+            document = _document(html, "black")
+            size.setHeight(max(size.height(), int(document.size().height()) + 6))
+        return size
+
+
+class RichComboBox(QComboBox):
+    """QComboBox whose current item (and list) can show a coloured word inside the text."""
+
+    def __init__(self):
+        super().__init__()
+        self.setItemDelegate(RichItemDelegate(self))
+
+    def paintEvent(self, event):
+        html = self.itemData(self.currentIndex(), RICH_ROLE)
+        if not html:
+            return super().paintEvent(event)
+        painter = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        option.currentText = ""
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        field = self.style().subControlRect(QStyle.CC_ComboBox, option,
+                                            QStyle.SC_ComboBoxEditField, self)
+        text_colour = self.palette().color(QPalette.ButtonText).name()
+        document = _document(html, text_colour, name_colour=AND_COLOUR if self.isEnabled() else text_colour)
+        painter.save()
+        painter.translate(field.left() + 4, field.top() + (field.height() - document.size().height()) / 2)
+        painter.setClipRect(QRectF(0, 0, field.width() - 4, document.size().height() + 2))
+        document.drawContents(painter)
+        painter.restore()
+
+
+# ============================================================
 # TAB
 # ============================================================
 
 
+DARK_RED = "#8b0000"
+
+
+def _red(text):
+    return f'<span style="color:{DARK_RED}; font-weight:bold;">{escape(text)}</span>'
+
+
 class ReorganiseTab(TaskTab):
+    ORANGE_SETTINGS = True
     def __init__(self, ctx):
         super().__init__(
-            ctx, "Re-Organise Raw CMRI Images",
-            "Copies the raw DICOM files into SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING / DERIVED "
-            "folders, with SAX and flow images grouped into Phase_XX folders by TriggerTime rank. "
-            "Originals are never moved. A grouping_report.csv is written to the output folder.")
-        self.slot_combo = QComboBox()
+            ctx, "Re-Organise the CMRI Data",
+            # rich text (the paragraph tag makes Qt treat the whole text as HTML); dark red words
+            f"<p>Copies the raw DICOM files into {_red('SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING')} "
+            f"folders, with SAX and flow images grouped into {_red('Phase_XX')} folders by "
+            f"TriggerTime rank. Originals are never moved. A {_red('grouping_report.csv')} is "
+            "written to the output folder.</p>")
+        self.slot_combo = RichComboBox()
         for key in RESULT_KEYS:
             self.slot_combo.addItem(slot_name(ctx, key), key)  # the names from the Setup tab
         self.slot_combo.addItem("Both", "AB")
         self.slot_combo.setToolTip("Slot A and B can hold two different patients (set their raw and "
                                    "re-organised folders on the Setup tab).")
-        self.form.addRow("Re-organise images of", self.slot_combo)
+        self.form.addRow("Re-organise images of patient(s)", self.slot_combo)
         self.update_slot_names()
         ctx.grid_changed.connect(self.update_slot_names)  # also emitted when a name is edited
+        ctx.fields_changed.connect(self.update_slot_names)  # and when any folder is typed in
         self.clear_check = QCheckBox("Delete the previous output folder first")
         self.clear_check.setToolTip("Only tick this if the output folder holds generated results only.")
         self.form.addRow(self.clear_check)
@@ -269,7 +378,33 @@ class ReorganiseTab(TaskTab):
         names = [slot_name(self.ctx, key) for key in RESULT_KEYS]
         for index, name in enumerate(names):
             self.slot_combo.setItemText(index, name)
-        self.slot_combo.setItemText(len(names), " and ".join(names))
+            self.slot_combo.setItemData(index, name_html(name), RICH_ROLE)  # name: bold dark red
+        self.slot_combo.setItemText(len(names), " and ".join(names))  # plain text (searching, tooltips)
+        self.slot_combo.setItemData(len(names), " and ".join(name_html(n) for n in names), RICH_ROLE)
+        self.update_slot_availability()
+        self.slot_combo.update()
+
+    def slot_has_input(self, key):
+        """True when the Setup tab has both image folders typed in for this patient."""
+        if key == "A":
+            fields = (getattr(self.ctx, "raw_dir", ""), getattr(self.ctx, "reorg_dir", ""))
+        else:
+            fields = (getattr(self.ctx, "raw_dir_b", ""), getattr(self.ctx, "reorg_dir_b", ""))
+        return all(str(value or "").strip() for value in fields)
+
+    def update_slot_availability(self):
+        """Grey out the options whose Setup-tab folder fields are empty ('A and B' needs both)."""
+        usable = {"A": self.slot_has_input("A"), "B": self.slot_has_input("B")}
+        usable["AB"] = usable["A"] and usable["B"]
+        model = self.slot_combo.model()
+        for index in range(self.slot_combo.count()):
+            key = ("A", "B", "AB")[index]
+            model.item(index).setEnabled(usable[key])
+        if not usable[("A", "B", "AB")[self.slot_combo.currentIndex()]]:
+            for index, key in enumerate(("A", "B", "AB")):  # move off a greyed-out choice
+                if usable[key]:
+                    self.slot_combo.setCurrentIndex(index)
+                    break
 
     def make_job(self):
         jobs, seen = [], set()
@@ -278,10 +413,15 @@ class ReorganiseTab(TaskTab):
             if (raw, out) in seen:  # both slots use the same images: do it once
                 continue
             seen.add((raw, out))
+            if not str(raw).strip() or not str(out).strip():
+                raise ValueError(f"The raw and re-organised folders of {slot_name(self.ctx, key)} "
+                                 "are not set. Set them on the Setup tab.")
             if not Path(raw).is_dir():
                 raise ValueError(f"Raw DICOM folder of slot {key} not found:\n{raw}\n\n"
                                  "Set it on the Setup tab.")
             jobs.append((key, raw, out))
+        for _, _, out in jobs:
+            Path(out).mkdir(parents=True, exist_ok=True)  # a missing output folder is created
         clear = self.clear_check.isChecked()
         if clear and QMessageBox.question(
                 self, APP_NAME,

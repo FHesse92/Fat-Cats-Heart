@@ -31,9 +31,16 @@ CineMA (needs PyTorch and: pip install git+https://github.com/mathpluscode/CineM
 download from Hugging Face on first use).
 """
 
+import os
+
+# switch the oneDNN notice (and its small numerical differences) off before TensorFlow is loaded
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"  # 0 = all, 1 = hide INFO, 2 = also hide WARNING, 3 = also hide ERROR
+
 import base64
 import importlib
 import numpy as np
+import re
 import sys
 import traceback
 
@@ -75,8 +82,8 @@ DEFAULTS = {
     "grid_dir_b": _BASE + r"\Data\LV_3D_Grid_B",
     "name_a": "Result A",
     "name_b": "Result B",
-    "raw_dir_b": "",    # blank = the same images as slot A (comparing two models on one patient)
-    "reorg_dir_b": "",  # blank = the same re-organised folder as slot A
+    "raw_dir_b": "",    # patient B is independent of patient A: its own folders
+    "reorg_dir_b": "",
     "outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_o.h5",
     "inner_weights": _BASE + r"\Software\FaronCode\FCN\weights\lvsc_i.h5",
     "rv_outer_weights": _BASE + r"\Software\FaronCode\FCN\weights\rvsc_o.h5",
@@ -93,6 +100,7 @@ RV_NPZ_FILENAME = "rv_3d_grid.npz"  # right-ventricle masks of the same phase an
 
 
 DISPLACEMENT_FILENAME = "lv_displacement.npz"
+RV_DISPLACEMENT_FILENAME = "rv_displacement.npz"  # same kind of file for the right ventricle
 
 
 RESULT_KEYS = ("A", "B")  # two segmentation results that can be compared side by side
@@ -102,8 +110,98 @@ RESULT_LABELS = {"A": "Result A (main folder)", "B": "Result B (comparison folde
 
 
 # The two slots. Each slot has its own result folder and, optionally, its own images, so the
-# slots can hold two models on ONE patient (leave the slot-B image folders blank) or TWO patients.
+# slots hold two models on ONE patient (type the same image folders for both) or TWO patients.
 # These helpers accept any object with the Context attributes and fall back to slot A.
+
+
+HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
+
+
+def check_h5_file(path):
+    """'' when `path` looks like a usable Keras .h5 weights file, else a short reason."""
+    path = Path(str(path).strip())
+    if not path.is_file():
+        return "file not found"
+    if path.suffix.lower() not in (".h5", ".hdf5"):
+        return "not an .h5 file"
+    try:
+        if path.stat().st_size == 0:
+            return "file is empty"
+        with open(path, "rb") as handle:
+            for offset in (0, 512, 1024, 2048):  # the HDF5 signature may follow a user block
+                handle.seek(offset)
+                if handle.read(8) == HDF5_SIGNATURE:
+                    return ""
+    except OSError as error:
+        return f"cannot be read ({error})"
+    return "not a valid HDF5 file (wrong header)"
+
+
+def pulse_fold_number(text):
+    """Fold number in a checkpoint path such as 'fold_0/best_model.pth', 'Fold0', 'fold-3.pth' or
+    '2/best_model.pth' (case and separator do not matter); None when there is none."""
+    text = str(text).replace("\\", "/")
+    match = re.search(r"fold[\s_\-]*(\d+)", text, re.I)
+    if match:
+        return int(match.group(1))
+    for part in text.split("/"):  # a folder or file named just by its number
+        stem = part.rsplit(".", 1)[0]
+        if stem.isdigit():
+            return int(stem)
+    return None
+
+
+def pulse_checkpoint_files(path):
+    """Checkpoint files of a PULSE weights folder, found exactly as Segment loads them."""
+    path = Path(path)
+    return (sorted(path.glob("fold_*/best_model.pth")) or sorted(path.glob("fold_*.pth"))
+            or sorted(path.glob("*/best_model.pth")) or sorted(path.glob("*.pth")))
+
+
+def check_pulse_weights(path):
+    """(problem, folds): problem is '' when the PULSE weights can be loaded; folds lists the
+    fold numbers that could be read from the file or folder names (may be empty)."""
+    path = Path(str(path).strip())
+    if not path.exists():
+        return "folder not found", []
+    if path.is_file():
+        return ("" if path.suffix.lower() == ".pth" and path.stat().st_size else
+                "not a .pth checkpoint"), []
+    found = pulse_checkpoint_files(path)
+    if not found:
+        return ("no .pth checkpoints found (expected fold_0/best_model.pth ... fold_4/best_model.pth "
+                "inside the selected folder)"), []
+    empty = [p.parent.name or p.name for p in found if p.stat().st_size == 0]
+    folds = sorted({n for n in (pulse_fold_number(p.relative_to(path).as_posix()) for p in found)
+                    if n is not None})
+    if empty:
+        return f"empty checkpoint file in {', '.join(empty)}", folds
+    return "", folds
+
+def pulse_weights_info(path):
+    """What the PULSE weights path on the Setup tab holds:
+    {"kind": "none" | "single" | "multi", "folds": [...], "fold": int | None, "count": int}.
+    multi = a weights folder with several checkpoints (the folds); single = one checkpoint
+    (a .pth file, or a folder such as .../fold_2 holding one)."""
+    info = {"kind": "none", "folds": [], "fold": None, "count": 0}
+    text = str(path or "").strip()
+    if not text or check_pulse_weights(text)[0]:
+        return info
+    path = Path(text)
+    files = [path] if path.is_file() else pulse_checkpoint_files(path)
+    info["count"] = len(files)
+    if len(files) == 1:
+        info["kind"] = "single"
+        holder = path if path.is_dir() else files[0]
+        for name in (path.name, path.parent.name, files[0].stem):  # fold_2 folder / fold_2.pth file
+            number = pulse_fold_number(name)
+            if number is not None:
+                info["fold"] = number
+                break
+    else:
+        info["kind"] = "multi"
+        info["folds"] = check_pulse_weights(text)[1]
+    return info
 
 
 def slot_name(ctx, key):
@@ -112,15 +210,13 @@ def slot_name(ctx, key):
 
 
 def slot_raw(ctx, key):
-    """Raw DICOM folder of a slot (slot B falls back to slot A when left blank)."""
-    own = str(getattr(ctx, "raw_dir_b", "") or "").strip() if key == "B" else ""
-    return own or str(getattr(ctx, "raw_dir", ""))
+    """Raw DICOM folder of a slot (each patient has its own; slot B never falls back to A)."""
+    return str(getattr(ctx, "raw_dir_b" if key == "B" else "raw_dir", "") or "").strip()
 
 
 def slot_reorg(ctx, key):
-    """Re-organised output folder of a slot (slot B falls back to slot A when left blank)."""
-    own = str(getattr(ctx, "reorg_dir_b", "") or "").strip() if key == "B" else ""
-    return own or str(getattr(ctx, "reorg_dir", ""))
+    """Re-organised output folder of a slot (each patient has its own; slot B never falls back to A)."""
+    return str(getattr(ctx, "reorg_dir_b" if key == "B" else "reorg_dir", "") or "").strip()
 
 
 def _same_folder(a, b):
@@ -142,6 +238,7 @@ class Context(QObject):
     """Folder settings shared by every tab; persisted with QSettings."""
 
     grid_changed = pyqtSignal()  # segmentation / displacement data changed on disk
+    fields_changed = pyqtSignal()  # any Setup-tab field was edited
 
     def __init__(self):
         super().__init__()
@@ -283,15 +380,25 @@ def calculate_voxel_spacing(x, y, z):
     return tuple(spacing)
 
 
-def list_phases(grid_dir):
+def _phases_with(grid_dir, filenames):
     phases = []
     for folder in Path(grid_dir).glob("Phase_*"):
-        if (folder / NPZ_FILENAME).is_file():
+        if any((folder / name).is_file() for name in filenames):
             try:
                 phases.append(int(folder.name.split("_")[-1]))
             except ValueError:
                 continue
     return sorted(phases)
+
+
+def list_phases(grid_dir):
+    """Phases that have a left-ventricle and/or a right-ventricle result (each is independent)."""
+    return _phases_with(grid_dir, (NPZ_FILENAME, RV_NPZ_FILENAME))
+
+
+def list_lv_phases(grid_dir):
+    """Phases that have a left-ventricle result."""
+    return _phases_with(grid_dir, (NPZ_FILENAME,))
 
 
 def shared_phases(phases_by_result):
@@ -356,9 +463,8 @@ def split_lv_and_stray(labels, outer, inner, bridge_px=STRAY_BRIDGE_PX):
 
 
 def list_rv_phases(grid_dir):
-    """Phases of a result folder that also have a right-ventricle file."""
-    return [p for p in list_phases(grid_dir)
-            if (Path(grid_dir) / f"Phase_{p:02d}" / RV_NPZ_FILENAME).is_file()]
+    """Phases of a result folder that have a right-ventricle file."""
+    return _phases_with(grid_dir, (RV_NPZ_FILENAME,))
 
 
 def load_rv_phase(grid_dir, phase_index, shape):
@@ -374,7 +480,7 @@ def load_rv_phase(grid_dir, phase_index, shape):
             model = str(data["segmentation_model"]) if "segmentation_model" in data else ""
     except (KeyError, ValueError, OSError):
         return None
-    if outer.shape != tuple(shape) or inner.shape != outer.shape:
+    if (shape is not None and outer.shape != tuple(shape)) or inner.shape != outer.shape:
         return None
     # keep one connected structure, like the LV (small stray detections elsewhere are dropped)
     labels = (outer & ~inner).astype(np.uint8) + 2 * inner.astype(np.uint8)
@@ -384,10 +490,33 @@ def load_rv_phase(grid_dir, phase_index, shape):
             "model": model}
 
 
+def _load_rv_only_phase(grid_dir, phase_index):
+    """Phase data for a result that has only the right ventricle: an empty LV on the RV's grid."""
+    rv_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / RV_NPZ_FILENAME
+    if not rv_file.is_file():
+        return None
+    with np.load(rv_file, allow_pickle=False) as data:
+        x, y, z = (data[k].copy() for k in ("grid_x_mm", "grid_y_mm", "grid_z_mm"))
+        trigger = data["trigger_times_ms"].copy() if "trigger_times_ms" in data else None
+        slice_pos = data["slice_positions_mm"].copy() if "slice_positions_mm" in data else None
+        sources = [str(f) for f in data["source_files"]] if "source_files" in data else []
+    rv = load_rv_phase(grid_dir, phase_index, None)
+    if rv is None:
+        raise ValueError(f"{rv_file} could not be read.")
+    empty = np.zeros(x.shape, dtype=bool)
+    return {"has_lv": False, "rv": rv, "labels": np.zeros(x.shape, dtype=np.uint8), "stray": empty,
+            "outer": empty, "inner": empty, "myocardium": empty,
+            "x": x, "y": y, "z": z, "trigger_times": trigger, "slice_positions": slice_pos,
+            "source_files": sources, "model": rv["model"]}
+
+
 def load_phase(grid_dir, phase_index, remove_stray=True):
     npz_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / NPZ_FILENAME
     if not npz_file.is_file():
-        raise FileNotFoundError(npz_file)
+        rv_only = _load_rv_only_phase(grid_dir, phase_index)
+        if rv_only is None:
+            raise FileNotFoundError(npz_file)
+        return rv_only
 
     required = ("labels", "outer_mask", "inner_mask",
                 "grid_x_mm", "grid_y_mm", "grid_z_mm")
@@ -418,6 +547,7 @@ def load_phase(grid_dir, phase_index, remove_stray=True):
     rv = load_rv_phase(grid_dir, phase_index, labels.shape)
 
     return {
+        "has_lv": True,    # False for a result that holds only the right ventricle
         "rv": rv,          # right ventricle {"labels", "outer", "inner", "wall", "model"} or None
         "labels": labels,  # LV only (1 myocardium, 2 cavity); stray masks are in "stray"
         "stray": stray,    # masks that are not part of the LV, shown in the 2D Viewer but never meshed
@@ -446,6 +576,9 @@ def cavity_volumes(grid_dir, phases):
     counts = []
     for phase in phases:
         path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
+        if not path.is_file():  # right-ventricle-only phase: no LV cavity
+            counts.append(0)
+            continue
         with np.load(path, allow_pickle=False) as data:
             labels = data["labels"]
             outer = data["outer_mask"] if "outer_mask" in data else labels > 0
@@ -525,6 +658,8 @@ def phase_times(grid_dir, phases):
     times = []
     for phase in phases:
         path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
+        if not path.is_file():  # right-ventricle-only phase
+            path = Path(grid_dir) / f"Phase_{phase:02d}" / RV_NPZ_FILENAME
         with np.load(path, allow_pickle=False) as data:
             if "trigger_times_ms" not in data:
                 return None
@@ -570,6 +705,9 @@ class PhaseMatcher:
         i = phases_a.index(phase_a)
         if mode == "landmarks":
             a, b = self._info("A", phases_a), self._info("B", phases_b)
+            if not (np.any(a["volumes"] > 0) and np.any(b["volumes"] > 0)):
+                mode = "number"  # a result without an LV has no cavity volume to find ED and ES
+        if mode == "landmarks":
             return phases_b[nearest_cycle_index(a["positions"][i], b["positions"])]
         if mode == "time":
             a, b = self._info("A", phases_a), self._info("B", phases_b)
@@ -642,13 +780,37 @@ def path_row(line_edit, choose_dir=True, file_filter="All Files (*.*)", on_chang
     return container
 
 
+class GreyUntilUsedEdit(QLineEdit):
+    """Line edit that looks greyed out while it is empty and not being edited, but can be clicked."""
+
+    GREY = "QLineEdit { background-color: #e3e3e3; color: #8a8a8a; }"
+    NAME = "QLineEdit { color: #8b0000; font-weight: bold; }"  # a typed patient name
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.textChanged.connect(self.refresh_look)
+        self.refresh_look()
+
+    def refresh_look(self, *_):
+        grey = not self.text().strip() and not self.hasFocus()
+        self.setStyleSheet(self.GREY if grey else self.NAME)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.refresh_look()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.refresh_look()
+
+
 class SetupTab(QWidget):
     FIELDS = (
         ("name_a", "Patient A Name (e.g. Patient 1, or the Model)", None),
         ("raw_dir", "Raw CMRI DICOM Folder", True),
         ("reorg_dir", "Re-organised CMRI DICOM Folder", True),
         ("grid_dir", "Results Folder: Geometry and Displacement", True),
-        ("name_b", "Patient B Name (Optional - Same as Patient A if Blank)", None),
+        ("name_b", "Patient B Name (Optional)", None),
         ("raw_dir_b", "Raw CMRI DICOM Folder", True),
         ("reorg_dir_b", "Re-organised CMRI DICOM Folder", True),
         ("grid_dir_b", "Results Folder: Geometry and Displacement", True),
@@ -672,6 +834,7 @@ class SetupTab(QWidget):
         super().__init__()
         self.ctx = ctx
         self.edits = {}
+        self.b_widgets = []
 
         layout = QVBoxLayout(self)
         title = QLabel(APP_NAME)
@@ -710,22 +873,39 @@ class SetupTab(QWidget):
                 header = QLabel(self.MODEL_OF[key])
                 headers.append(header)
                 form.addRow(header)
-            edit = QLineEdit(getattr(ctx, key))
+            edit = (GreyUntilUsedEdit if key == "name_b" else QLineEdit)(getattr(ctx, key))
             edit.editingFinished.connect(lambda k=key: self.commit(k))
             self.edits[key] = edit
+            if key == "name_a":
+                edit.setStyleSheet(GreyUntilUsedEdit.NAME)  # patient names are bold dark red
             caption = QLabel(label)
+            if key in ("name_a", "name_b"):  # bold patient names, hint stays normal
+                head, _, hint = label.partition(" (")
+                if key == "name_a":
+                    hint = hint.replace("Patient 1", "<i>Patient 1</i>").replace("the Model", "<i>the Model</i>")
+                caption.setText(f"<b>{head}</b>" + (f" ({hint}" if hint else ""))
             if key in self.INDENTED:  # the folders sit under their patient's name
                 caption.setIndent(28)
             if is_dir is None:  # plain text
                 form.addRow(caption, edit)
                 continue
-            form.addRow(caption, path_row(edit, choose_dir=is_dir,
-                                          file_filter="Keras weights (*.h5);;All Files (*.*)"))
+            row = path_row(edit, choose_dir=is_dir,
+                           file_filter="Keras weights (*.h5);;All Files (*.*)")
+            if self.PATIENT_OF.get(key) == "B":
+                self.b_widgets += [caption, row]  # greyed out until Patient B has a name
+            form.addRow(caption, row)
         self.gpu_edit = QLineEdit(ctx.gpu)
         self.gpu_edit.setPlaceholderText("If left blank, GPU automatically chosen")
+        tip = ("Which GPU to use. Examples:\n"
+               "0  - the first GPU (most common)\n"
+               "1  - the second GPU\n"
+               "0,1 - make both visible (a single network still runs on the first)\n"
+               "Leave blank to let the program choose automatically.")
+        self.gpu_edit.setToolTip(tip)
         self.gpu_edit.editingFinished.connect(lambda: self.commit("gpu"))
         gpu_caption = QLabel("CUDA Device Index")
         headers.append(gpu_caption)  # bold, like the model names
+        gpu_caption.setToolTip(tip)
         model_form.addRow(gpu_caption, self.gpu_edit)
         for box in (folder_box, model_box):
             # bold box titles; the rows inside keep the normal font
@@ -738,6 +918,8 @@ class SetupTab(QWidget):
             header.setFont(bold)
         layout.addWidget(folder_box)
         layout.addWidget(model_box)
+        self.edits["name_b"].textChanged.connect(self.update_b_enabled)
+        self.update_b_enabled()
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -748,9 +930,34 @@ class SetupTab(QWidget):
         layout.addStretch()
         self.recheck(emit=False)
 
+    def update_b_enabled(self, *_):
+        """Patient B's folders are greyed out until Patient B has a name."""
+        named = bool(self.edits["name_b"].text().strip())
+        for widget in self.b_widgets:
+            widget.setEnabled(named)
+
+    def autofill_patient_b(self, key):
+        """Patient B typed the same Raw (or Re-organised) folder as patient A: the images are the
+        same, so fill the other empty image folder of patient B from patient A as well."""
+        pairs = {"raw_dir_b": ("raw_dir", "reorg_dir_b", "reorg_dir"),
+                 "reorg_dir_b": ("reorg_dir", "raw_dir_b", "raw_dir")}
+        if key not in pairs:
+            return
+        a_key, other_b, other_a = pairs[key]
+        typed, a_value = str(getattr(self.ctx, key)).strip(), str(getattr(self.ctx, a_key)).strip()
+        if not typed or not a_value or not _same_folder(typed, a_value):
+            return
+        if str(getattr(self.ctx, other_b)).strip() or not str(getattr(self.ctx, other_a)).strip():
+            return  # the other field is already filled in, or patient A has nothing to copy
+        value = str(getattr(self.ctx, other_a)).strip()
+        self.ctx.set(other_b, value)
+        self.edits[other_b].setText(value)
+
     def commit(self, key):
         widget = self.gpu_edit if key == "gpu" else self.edits[key]
         self.ctx.set(key, widget.text().strip())
+        self.autofill_patient_b(key)
+        self.ctx.fields_changed.emit()
         if key in ("grid_dir", "grid_dir_b", "name_a", "name_b", "raw_dir_b"):
             self.ctx.grid_changed.emit()
         self.recheck(emit=False)
@@ -763,18 +970,34 @@ class SetupTab(QWidget):
             if is_dir is None:
                 continue
             value = str(getattr(self.ctx, key)).strip()
-            who = (f"Patient {self.PATIENT_OF[key]}: " if key in self.PATIENT_OF
-                   else f"{self.MODEL_OF[key]}: " if key in self.MODEL_OF else "")
-            if key in ("raw_dir_b", "reorg_dir_b") and not value:
-                lines.append(f"\u2013  {who}{label.split(' (')[0]}  (blank: slot B uses slot A's)")
-                continue
+            who = (f"Patient {self.PATIENT_OF[key]} -> " if key in self.PATIENT_OF
+                   else f"{self.MODEL_OF[key]} -> " if key in self.MODEL_OF else "")
             if not value:
                 lines.append(f"{'\u2013' if key in optional else '\u2718'}  {who}{label.split(' (')[0]}")
                 continue
             path = Path(value)
             ok = path.is_dir() if is_dir else path.is_file()
+            detail = ""
+            if not is_dir:  # FCN weights: must be a real .h5 file
+                problem = check_h5_file(path)
+                ok, detail = not problem, f"  ({problem})" if problem else ""
+            elif key == "pulse_weights":
+                problem, folds = check_pulse_weights(path)
+                ok = not problem
+                if problem:
+                    detail = f"  ({problem})"
+                else:
+                    n_files = len(pulse_checkpoint_files(path)) if path.is_dir() else 1
+                    detail = ("  (all 5 folds found)" if folds == [0, 1, 2, 3, 4] else
+                              f"  ({n_files} checkpoint file(s) found"
+                              + (f", folds {', '.join(map(str, folds))}" if folds else "")
+                              + "; 'All folds' uses these)")
+            if not ok and key in ("reorg_dir", "reorg_dir_b", "grid_dir", "grid_dir_b"):
+                # output folders are created by Re-Organise / Segment when they are needed
+                lines.append(f"+  {who}{label.split(' (')[0]}  (will be created)")
+                continue
             mark = "\u2714" if ok else ("\u2013" if key in optional else "\u2718")
-            lines.append(f"{mark}  {who}{label.split(' (')[0]}")
+            lines.append(f"{mark}  {who}{label.split(' (')[0]}{detail}")
         lines.append("\nSlots hold: " + ("two results of ONE patient (same images)"
                                          if same_patient(self.ctx) else "TWO different patients"))
         for key in RESULT_KEYS:
@@ -782,7 +1005,7 @@ class SetupTab(QWidget):
             phases = list_phases(folder) if folder.is_dir() else []
             lines.append(f"Segmented phases in slot {key} ({slot_name(self.ctx, key)}): {len(phases)}"
                          + ("  (the folder is created when Segment saves a result there)"
-                            if key == "B" and not folder.is_dir() else ""))
+                            if not folder.is_dir() else ""))
         self.status.setText("\n".join(lines))
         if emit:
             self.ctx.grid_changed.emit()
@@ -792,6 +1015,7 @@ class TaskTab(QWidget):
     """Settings form + Run/Cancel + progress bar + log. Subclasses build a job."""
 
     active_tab = None  # only one background task at a time
+    ORANGE_SETTINGS = False  # True: the Settings box is orange, like the boxes on the Setup tab
 
     def __init__(self, ctx, heading, blurb):
         super().__init__()
@@ -807,6 +1031,9 @@ class TaskTab(QWidget):
         layout.addWidget(text)
 
         self.form_box = QGroupBox("Settings")
+        self.form_box.setObjectName("orangeBox" if self.ORANGE_SETTINGS else "settingsBox")
+        if self.ORANGE_SETTINGS:
+            self.form_box.setProperty("taskBox", True)  # bold title, normal rows (see APP_STYLE)
         self.form = QFormLayout(self.form_box)
         layout.addWidget(self.form_box)
 
@@ -921,15 +1148,30 @@ QPushButton:pressed { background-color: #ea9c9c; }
 QPushButton:disabled { background-color: #f3dede; color: #9a8a8a; border-color: #e6c8c8; }
 QGroupBox { border: 1px solid #e3a9a9; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+QGroupBox#settingsBox, QGroupBox#controlsBox { font-weight: bold; }
+QGroupBox#settingsBox QWidget, QGroupBox#controlsBox QWidget { font-weight: normal; }
+QGroupBox#settingsBox::title, QGroupBox#controlsBox::title { font-weight: bold; }
 QGroupBox#orangeBox { background-color: #ffe6cc; border: 2px solid #f08c1e; border-radius: 8px;
                       margin-top: 16px; padding-top: 10px; }
+QGroupBox#orangeBox[taskBox="true"] { font-weight: bold; }
+QGroupBox#orangeBox[taskBox="true"] QWidget { font-weight: normal; }
+QGroupBox#orangeBox[taskBox="true"]::title { font-weight: bold; }
 QGroupBox#orangeBox::title { color: #a85200; font: bold 15px; font-weight: bold; }
 QGroupBox#orangeBox QLabel, QGroupBox#orangeBox QWidget { background-color: transparent; }
 QGroupBox#orangeBox QLineEdit { background-color: #ffffff; }
 QGroupBox#orangeBox QLineEdit:disabled { background-color: #e6e0da; color: #7d746c;
                                          border-color: #cbbfb3; }
+QGroupBox#orangeBox QComboBox, QGroupBox#orangeBox QSpinBox, QGroupBox#orangeBox QDoubleSpinBox,
+QGroupBox#orangeBox QAbstractItemView { background-color: #ffffff; }
+QGroupBox#orangeBox QComboBox:disabled, QGroupBox#orangeBox QSpinBox:disabled,
+QGroupBox#orangeBox QDoubleSpinBox:disabled { background-color: #e6e0da; color: #7d746c;
+                                              border: 1px solid #cbbfb3; }
+QGroupBox#orangeBox QLabel:disabled, QGroupBox#orangeBox QCheckBox:disabled { color: #a99d9d; }
 QGroupBox#orangeBox QPushButton { background-color: #ffd29a; border-color: #e0922e; }
 QGroupBox#orangeBox QPushButton:hover { background-color: #ffc27a; }
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #e4dcdc; color: #9b8f8f; border: 1px solid #d3c6c6; }
+QLabel:disabled, QCheckBox:disabled { color: #a99d9d; }
 QProgressBar { background-color: #ffffff; border: 1px solid #dba3a3; border-radius: 3px;
                text-align: center; }
 QProgressBar::chunk { background-color: #f08c8c; }
@@ -938,6 +1180,41 @@ QSlider::groove:horizontal { height: 4px; background: #e3b5b5; border-radius: 2p
 QSlider::handle:horizontal { background: #e07070; width: 14px; margin: -6px 0; border-radius: 7px; }
 QToolTip { background-color: #fff6e8; color: #000000; border: 1px solid #f08c1e; }
 """
+
+
+
+def check_box_style():
+    """Stylesheet that draws clear square tick boxes inside the orange boxes (the tick picture is
+    written once to the temp folder; without it the plain style is used)."""
+    base = ("QGroupBox#orangeBox QCheckBox::indicator { width: 16px; height: 16px; "
+            "border: 2px solid #f08c1e; border-radius: 3px; background-color: #ffffff; }\n"
+            "QGroupBox#orangeBox QCheckBox::indicator:hover { border-color: #c96f00; }\n"
+            "QGroupBox#orangeBox QCheckBox::indicator:disabled { border-color: #cbbfb3; "
+            "background-color: #e6e0da; }\n")
+    try:
+        import tempfile
+        from PyQt5.QtGui import QColor, QPainter, QPen
+        folder = Path(tempfile.gettempdir()) / "FatCatsHeart"
+        folder.mkdir(parents=True, exist_ok=True)
+        images = {}
+        for name, colour in (("tick", "#a85200"), ("tick_off", "#9b8f8f")):
+            pixmap = QPixmap(16, 16)
+            pixmap.fill(Qt.transparent)
+            painter = QPainter(pixmap)
+            pen = QPen(QColor(colour))
+            pen.setWidth(2)
+            painter.setPen(pen)
+            painter.drawLine(3, 8, 6, 12)
+            painter.drawLine(6, 12, 13, 3)
+            painter.end()
+            path = folder / f"{name}.png"
+            if not pixmap.save(str(path)):
+                return base
+            images[name] = path.as_posix()
+        return (base + f"QGroupBox#orangeBox QCheckBox::indicator:checked {{ image: url({images['tick']}); }}\n"
+                f"QGroupBox#orangeBox QCheckBox::indicator:checked:disabled {{ image: url({images['tick_off']}); }}\n")
+    except Exception:  # noqa: BLE001  (a missing picture must not stop the app)
+        return base
 
 
 # ============================================================
@@ -1190,7 +1467,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLE)
+    app.setStyleSheet(APP_STYLE + check_box_style())
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(make_app_icon())  # also used by dialogs
     print("Building window...", flush=True)

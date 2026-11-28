@@ -25,6 +25,10 @@ import csv
 import math
 import numpy as np
 import os
+
+# switch the oneDNN notice off before TensorFlow is loaded
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"  # 0 = all, 1 = hide INFO, 2 = also hide WARNING, 3 = also hide ERROR
 import pydicom
 import re
 import sys
@@ -38,16 +42,23 @@ from scipy.ndimage import label as label_regions
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QHBoxLayout,
     QLabel,
     QMessageBox,
     QSpinBox,
+    QWidget,
 )
 
 # shared code: Main registers itself under this name when run as a script
+from Reorganise import RICH_ROLE, RichComboBox, name_html  # drop-down showing bold dark-red names
 from Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
+    check_h5_file,
+    check_pulse_weights,
+    pulse_fold_number,
+    pulse_weights_info,
     RV_NPZ_FILENAME,
     RESULT_KEYS,
     TaskTab,
@@ -55,10 +66,10 @@ from Main import (
     get_int,
     get_slice_coordinate,
     get_vector,
+    list_lv_phases,
     list_phases,
     list_rv_phases,
     slot_name,
-    slot_raw,
     slot_reorg,
 )
 
@@ -263,7 +274,17 @@ def get_fcn_model_builder():
     This is the former FCN_Model.py. TensorFlow is imported here, on first use, so the app
     starts quickly without it and the CUDA device chosen on the Setup tab is applied before
     TensorFlow loads."""
+    import logging
     import tensorflow as tf
+    # TF_CPP_MIN_LOG_LEVEL only silences TensorFlow's C++ messages; Python-side warnings such as
+    # "tf.placeholder is deprecated" come from this logger (and from absl), so raise both.
+    if hasattr(tf, "get_logger"):
+        tf.get_logger().setLevel(logging.ERROR)
+    try:
+        from absl import logging as absl_logging
+        absl_logging.set_verbosity(absl_logging.ERROR)
+    except ImportError:
+        pass
     from tensorflow.keras import optimizers
     from tensorflow.keras.layers import (
         Average,
@@ -683,11 +704,15 @@ def find_pulse_checkpoints(path, fold=None):
             "(or fold_0.pth ... fold_4.pth) - see checkpoints/README.md of the PULSE repository.")
     if fold is None:
         return found
-    chosen = [p for p in found
-              if re.search(r"fold_?(\d+)", p.relative_to(path).as_posix()) and
-              int(re.search(r"fold_?(\d+)", p.relative_to(path).as_posix()).group(1)) == int(fold)]
+    chosen = [p for p in found if pulse_fold_number(p.relative_to(path).as_posix()) == int(fold)]
     if not chosen:
-        raise FileNotFoundError(f"No checkpoint for fold {fold} in {path}.")
+        seen = sorted({n for n in (pulse_fold_number(p.relative_to(path).as_posix()) for p in found)
+                       if n is not None})
+        raise FileNotFoundError(
+            f"No checkpoint for fold {fold} in {path}. Checkpoints found: "
+            + ", ".join(p.relative_to(path).as_posix() for p in found[:8])
+            + (f" (fold numbers read from the names: {seen})" if seen else
+               " (no fold number could be read from these names)"))
     return chosen
 
 
@@ -919,7 +944,7 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
                                  labels[k, j, i], k, j, i))
 
     ctl.log(f"Phase {phase_index:02d}: shape={labels.shape}, slices={len(records)}, "
-            f"myocardium voxels={int(np.sum(labels == 1))}, cavity voxels={int(np.sum(labels == 2))}")
+            f"LV wall voxels={int(np.sum(labels == 1))}, LV cavity voxels={int(np.sum(labels == 2))}")
 
 
 def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
@@ -947,6 +972,8 @@ def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
         rv_inner_mask=inner.astype(np.uint8),
         grid_x_mm=grid_x, grid_y_mm=grid_y, grid_z_mm=grid_z,
         source_files=np.asarray([str(r["path"]) for r in records]),
+        slice_positions_mm=np.asarray([r["slice_coordinate"] for r in records], dtype=np.float32),
+        trigger_times_ms=np.asarray([r["trigger"] for r in records], dtype=np.float32),
         segmentation_model=np.asarray(str(model_name)),
     )
     ctl.log(f"Phase {phase_index:02d}: RV wall voxels={int(np.sum(labels == 1))}, "
@@ -962,12 +989,12 @@ MODEL_CINEMA = "cinema"
 MODEL_PULSE = "pulse"
 MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA, MODEL_PULSE)
 
-STRUCTURE_LV, STRUCTURE_BOTH, STRUCTURE_RV = "lv", "both", "rv"
-STRUCTURES = (STRUCTURE_LV, STRUCTURE_BOTH, STRUCTURE_RV)
+STRUCTURE_LV, STRUCTURE_RV, STRUCTURE_BOTH = "lv", "rv", "both"
+STRUCTURES = (STRUCTURE_LV, STRUCTURE_RV, STRUCTURE_BOTH)
 MODEL_LABELS = {
-    MODEL_FCN: "FCN (built-in, LVSC weights)",
-    MODEL_CINEMA: "CineMA (foundation model, 3D)",
-    MODEL_PULSE: "PULSE (DINOv2, 2.5D, 5-fold ensemble)",
+    MODEL_FCN: "FCN",
+    MODEL_CINEMA: "CineMA",
+    MODEL_PULSE: "PULSE",
 }
 
 
@@ -992,9 +1019,9 @@ def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
 
     With prefix="rv_" the same networks (trained on the RVSC right-ventricle data) fill
     record['rv_outer_mask'], ['rv_inner_mask'] and ['rv_labels'] (1 wall, 2 cavity)."""
-    what = "RV " if prefix else ""
+    what = "RV " if prefix else "LV "
     input_shape = (crop_size, crop_size, 1)
-    ctl.log(f"Loading {what}FCN models...")
+    ctl.log(f"Loading {what}outer and {what}cavity FCN models...")
     outer_model = fcn_model(input_shape, 2, weights=str(outer_weights))
     inner_model = fcn_model(input_shape, 2, weights=str(inner_weights))
 
@@ -1025,7 +1052,7 @@ def predict_fcn_masks(ctl, all_records, fcn_model, outer_weights, inner_weights,
         return np.concatenate(outputs, axis=0)
 
     outer_predictions = predict(outer_model, 0, f"{what}outer")
-    inner_predictions = predict(inner_model, len(images), f"{what}inner")
+    inner_predictions = predict(inner_model, len(images), f"{what}cavity")
 
     for index, record in enumerate(all_records):
         shape = original_shapes[index]
@@ -1181,6 +1208,21 @@ class CineMAPredictor:
         return torch.argmax(logits, dim=1)[0].to(torch.uint8).cpu().numpy()
 
 
+def quiet_cinema_logs():
+    """Hide the [INFO] lines of the cinema package (cached weights / config, loaded weights);
+    warnings and errors are still shown."""
+    import logging
+    names = ["cinema"] + [name for name in list(logging.root.manager.loggerDict)
+                          if name == "cinema" or name.startswith("cinema.")]
+    for name in names:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    try:  # in case the package logs through loguru instead
+        from loguru import logger
+        logger.disable("cinema")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def load_cinema_predictor(ctl, dataset, seed):
     """Download (first run only; cached afterwards) and load a fine-tuned CineMA SAX model."""
     try:
@@ -1196,6 +1238,7 @@ def load_cinema_predictor(ctl, dataset, seed):
             "(its dependencies, e.g. MONAI and safetensors, are listed in the repository)."
         ) from exc
 
+    quiet_cinema_logs()
     folder = f"finetuned/segmentation/{dataset}_{CINEMA_VIEW}"
     ctl.log(f"Loading CineMA ({dataset}, seed {seed}) from {CINEMA_REPO} "
             "- the first run downloads the weights from Hugging Face (internet needed)...")
@@ -1228,12 +1271,14 @@ def slice_order(records):
                                           else 0.0, r["path"].name))
 
 
-def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest):
+def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest,
+                         structure=STRUCTURE_LV):
     """Fill record['outer_mask'], ['inner_mask'] and ['labels'] for every phase with CineMA."""
     total = len(phase_groups)
     ctl.log(f"Segmenting {total} phases with CineMA (orientation: {ORIENTATIONS[orientation]}"
             f"{', slices reversed' if reverse_slices else ''})...")
     warned = False
+    heart_part = {STRUCTURE_LV: "LV", STRUCTURE_RV: "RV", STRUCTURE_BOTH: "LV and RV"}[structure]
     for number, (phase_index, records) in enumerate(sorted(phase_groups.items())):
         ctl.check()
         ordered = slice_order(records)
@@ -1246,7 +1291,7 @@ def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slic
         rows, cols = images[0].shape
         if (rows > CINEMA_INPUT_SIZE[1] or cols > CINEMA_INPUT_SIZE[0]) and not warned:
             ctl.log(f"NOTE: images are {rows}x{cols} px; CineMA takes 192x192, so the centre of "
-                    "each image is cropped. Check in the 2D Viewer tab that the whole LV is inside.")
+                    f"each image is cropped. Check in the 2D Viewer tab that the whole {heart_part} is inside.")
             warned = True
         volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
         prediction = cinema_volume_labels(volume, predictor)
@@ -1266,8 +1311,8 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                        structure=STRUCTURE_LV, rv_outer_weights="", rv_inner_weights=""):
     """Segment every SAX image with the chosen model, then write one 3D labelled grid per phase.
 
-    structure: STRUCTURE_LV, STRUCTURE_BOTH (LV and RV) or STRUCTURE_RV (adds the RV to an existing
-    LV result). The FCN gives RV wall + cavity; CineMA and PULSE give the RV cavity only."""
+    structure: STRUCTURE_LV, STRUCTURE_RV or STRUCTURE_BOTH (LV and RV); each is independent, so the
+    RV can be segmented without any LV result (and an existing LV result is left untouched). The FCN gives RV wall + cavity; CineMA and PULSE give the RV cavity only."""
     source_dir, grid_dir = Path(source_dir), Path(grid_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {source_dir}")
@@ -1277,9 +1322,6 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
         raise ValueError(f"Unknown structure: {structure!r}")
     do_lv = structure in (STRUCTURE_LV, STRUCTURE_BOTH)
     do_rv = structure in (STRUCTURE_RV, STRUCTURE_BOTH)
-    if structure == STRUCTURE_RV and not list_phases(grid_dir):
-        raise ValueError(f"No left-ventricle result found in:\n{grid_dir}\n\nThe RV is saved next "
-                         "to the LV grids: run the LV (or 'Left + right ventricle') first.")
 
     # --- load the framework and model first, so a missing package or weights fails early ---
     if model == MODEL_FCN:
@@ -1338,7 +1380,7 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                             bool(reverse_slices), bool(keep_largest))
     else:
         predict_cinema_masks(ctl, phase_groups, predictor, int(orientation),
-                             bool(reverse_slices), bool(keep_largest))
+                             bool(reverse_slices), bool(keep_largest), structure)
 
     grid_dir.mkdir(parents=True, exist_ok=True)
     failed_phases = []
@@ -1375,16 +1417,40 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
 # ============================================================
 
 
+def _dark_red(text):
+    """Bold dark-red words inside the tab description (rich text)."""
+    return f'<span style="color:#8b0000; font-weight:bold;">{text}</span>'
+
+
+INDENT_PX = 28  # indentation of the rows under 'Global specifications'
+
+
+
+def stored_model_family(grid_dir, filename):
+    """'FCN', 'CineMA' or 'PULSE' for the result file `filename` found in the phase folders of
+    grid_dir (None when there is none or the model was not recorded)."""
+    for folder in sorted(Path(grid_dir).glob("Phase_*")):
+        file = folder / filename
+        if not file.is_file():
+            continue
+        try:
+            with np.load(file, allow_pickle=False) as data:
+                name = str(data["segmentation_model"]) if "segmentation_model" in data.files else ""
+        except Exception:
+            continue
+        lowered = name.lower()
+        for family in ("cinema", "pulse", "fcn"):
+            if family in lowered:
+                return MODEL_LABELS[{"cinema": MODEL_CINEMA, "pulse": MODEL_PULSE, "fcn": MODEL_FCN}[family]]
+        return None
+    return None
+
+
 class SegmentTab(TaskTab):
+    ORANGE_SETTINGS = True
     FCN_NOTE = ("Built-in FCN: separate outer- and inner-contour networks on a centre crop. "
                 "Needs TensorFlow/Keras and the two .h5 weights files from the Setup tab.")
-    CINEMA_NOTE = ("CineMA: 3D foundation model (192 x 192 px, up to 16 slices per window) that "
-                   "segments LV myocardium, LV cavity and RV for each phase (the RV cavity is "
-                   "saved when 'Structures to segment' includes the right ventricle). Needs PyTorch and the 'cinema' package (pip install "
-                   "git+https://github.com/mathpluscode/CineMA); the weights download from "
-                   "Hugging Face on the first run. Open the 2D Viewer tab afterwards to check the "
-                   "outlines sit on the heart; if they look rotated or mirrored, change the "
-                   "image orientation or reverse the slice order below and run again.")
+    CINEMA_NOTE = ""  # no description shown for CineMA
 
     PULSE_NOTE = ("PULSE: 2.5D DINOv2 (ViT-B/14) + DPT network, trained on ACDC only, 256 x 256 px "
                   "per slice with its neighbouring slices as extra channels. Runs all five fold "
@@ -1395,111 +1461,196 @@ class SegmentTab(TaskTab):
 
     def __init__(self, ctx):
         super().__init__(
-            ctx, "Segment",
-            "Labels every short-axis cine image (0 = background, 1 = myocardium, 2 = LV cavity) "
-            "and writes one 3D grid per cardiac phase to "
-            "<result folder>/Phase_XX/lv_3d_grid.npz. The right ventricle (RV: 1 wall, 2 cavity) can be added as rv_3d_grid.npz. To compare two models, run one into "
-            "Result A and the other into Result B (both folders are set on the Setup tab); the "
-            "Compare and 3D Viewer tabs then show them together.")
+            ctx, "Segment the CMRI Data",
+            # rich text (the paragraph tag makes Qt treat the whole text as HTML)
+            "<p>Labels every short-axis cine image. For both the LV and RV, a 3D grid per cardiac "
+            f"phase is written as {_dark_red('lv_3d_grid.npz')} and {_dark_red('rv_3d_grid.npz')}, "
+            "respectively.</p>")
+        global_header = QLabel("Global Specification")
+        global_header.setStyleSheet("font-weight: bold;")  # beats the normal-weight rule of the box
+        self.form.addRow(global_header)
+
+        def indented(text):
+            label = QLabel(text)
+            label.setIndent(INDENT_PX)  # the global rows sit under their bold title
+            return label
+
+        self.result_combo = RichComboBox()  # names are bold dark red
+        for key in RESULT_KEYS:
+            self.result_combo.addItem(slot_name(ctx, key), key)  # the names from the Setup tab
+        self.form.addRow(indented("Segment images of patient"), self.result_combo)
+        ctx.grid_changed.connect(self.update_slot_names)  # also emitted when a name is edited
+        ctx.fields_changed.connect(self.update_slot_names)
+        self.update_slot_names()
         self.model_combo = QComboBox()
         self.model_combo.addItems([MODEL_LABELS[key] for key in MODEL_KEYS])
         self.model_combo.setCurrentIndex(MODEL_KEYS.index(MODEL_CINEMA))
         self.model_combo.currentIndexChanged.connect(self._model_changed)
-        self.form.addRow("Segmentation model", self.model_combo)
-        self.model_note = QLabel()
-        self.model_note.setWordWrap(True)
-        self.form.addRow(self.model_note)
+        self.form.addRow(indented("Segmentation model"), self.model_combo)
         self.structure_combo = QComboBox()
-        self.structure_combo.addItem("Left ventricle", STRUCTURE_LV)
-        self.structure_combo.addItem("Left + right ventricle", STRUCTURE_BOTH)
-        self.structure_combo.addItem("Right ventricle only (adds to an existing LV result)",
-                                     STRUCTURE_RV)
-        self.structure_combo.setToolTip(
-            "The right ventricle is saved as rv_3d_grid.npz next to each lv_3d_grid.npz and shows "
-            "up in the 2D and 3D Viewers whenever it exists. FCN uses the two RV weights files "
-            "from the Setup tab and gives wall + cavity; CineMA and PULSE give the RV cavity "
-            "only (they label no RV wall).")
+        self.structure_combo.addItem("Left ventricle (LV)", STRUCTURE_LV)
+        self.structure_combo.addItem("Right ventricle (RV)", STRUCTURE_RV)
+        self.structure_combo.addItem("LV and RV", STRUCTURE_BOTH)
         self.structure_combo.currentIndexChanged.connect(self._model_changed)
-        self.form.addRow("Structures to segment", self.structure_combo)
-        self.result_combo = QComboBox()
-        for key in RESULT_KEYS:
-            self.result_combo.addItem(f"Slot {key}", key)
-        self.result_combo.setToolTip("Folder this run writes to. An existing result there is overwritten.")
-        self.form.addRow("Save result to", self.result_combo)
+        self.form.addRow(indented("Structures to segment"), self.structure_combo)
 
-        self.source_combo = QComboBox()
-        self.source_combo.addItems(["Raw DICOM folder", "Re-organised SAX folder"])
-        self.form.addRow("Read images from", self.source_combo)
-        self.require_sax = QCheckBox("Only series whose description says short-axis (cine_segmented_sax)")
-        self.require_sax.setChecked(True)
-        self.form.addRow(self.require_sax)
-        self.csv_check = QCheckBox("Also export voxel coordinates to CSV (large files)")
+        self.csv_check = QCheckBox("Also export voxel coordinates to CSV")
         self.csv_check.setChecked(True)
-        self.form.addRow(self.csv_check)
+        csv_row = QWidget()  # indented like the other global rows
+        csv_layout = QHBoxLayout(csv_row)
+        csv_layout.setContentsMargins(INDENT_PX, 0, 0, 0)
+        csv_layout.addWidget(self.csv_check)
+        csv_layout.addStretch()
+        self.form.addRow(csv_row)
+
+        model_header = QLabel("AI Model Specification")
+        model_header.setStyleSheet("font-weight: bold;")
+        self.form.addRow(model_header)
+
+        def indented_check(box):
+            row = QWidget()  # a check box row, indented like the others in this section
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(INDENT_PX, 0, 0, 0)
+            layout.addWidget(box)
+            layout.addStretch()
+            self.form.addRow(row)
 
         self.batch_spin = QSpinBox()  # FCN only
         self.batch_spin.setRange(1, 256)
         self.batch_spin.setValue(32)
-        self.form.addRow("FCN batch size", self.batch_spin)
+        self.form.addRow(indented("FCN batch size"), self.batch_spin)
         self.crop_spin = QSpinBox()  # FCN only
         self.crop_spin.setRange(64, 512)
         self.crop_spin.setValue(200)
-        self.form.addRow("FCN centre-crop size (px)", self.crop_spin)
+        self.form.addRow(indented("FCN centre-crop size (px)"), self.crop_spin)
 
         self.dataset_combo = QComboBox()  # CineMA only
         for key, label in CINEMA_DATASETS:
             self.dataset_combo.addItem(label, key)
         self.dataset_combo.setCurrentIndex(1)
-        self.dataset_combo.setToolTip("Dataset the CineMA segmentation head was fine-tuned on.")
-        self.form.addRow("CineMA trained on", self.dataset_combo)
+        self.form.addRow(indented("CineMA trained on"), self.dataset_combo)
         self.seed_combo = QComboBox()
         for seed in CINEMA_SEEDS:
             self.seed_combo.addItem(f"Seed {seed}", seed)
-        self.seed_combo.setToolTip("Three independently trained copies exist for each dataset.")
-        self.form.addRow("CineMA model copy", self.seed_combo)
+        self.form.addRow(indented("CineMA model copy"), self.seed_combo)
         self.orient_combo = QComboBox()  # CineMA only
         self.orient_combo.addItems(list(ORIENTATIONS))
         self.orient_combo.setToolTip(
             "The network may expect a different image orientation than the DICOM array. "
             "The image is transformed for the network and the result transformed back.")
-        self.form.addRow("CineMA/PULSE image orientation", self.orient_combo)
-        self.pulse_fold_combo = QComboBox()  # PULSE only
-        self.pulse_fold_combo.addItem("All folds (5-model ensemble)", None)
-        for fold in range(5):
-            self.pulse_fold_combo.addItem(f"Fold {fold} only (faster)", fold)
-        self.form.addRow("PULSE models", self.pulse_fold_combo)
+        self.form.addRow(indented("CineMA/PULSE image orientation"), self.orient_combo)
+        self.pulse_fold_combo = QComboBox()  # PULSE only; its items follow the Setup-tab weights path
+        self.form.addRow(indented("PULSE models"), self.pulse_fold_combo)
         self.pulse_flip_check = QCheckBox("PULSE: average 4 flips (slower, usually smoother)")
         self.pulse_flip_check.setChecked(True)
-        self.form.addRow(self.pulse_flip_check)
+        indented_check(self.pulse_flip_check)
         self.reverse_check = QCheckBox("CineMA/PULSE: feed the slices in reverse order (apex first)")
-        self.form.addRow(self.reverse_check)
+        indented_check(self.reverse_check)
         self.keep_check = QCheckBox("CineMA/PULSE: keep only the largest connected LV region")
         self.keep_check.setChecked(True)
-        self.form.addRow(self.keep_check)
+        indented_check(self.keep_check)
+        self._add_tooltips()
+        ctx.fields_changed.connect(self.update_pulse_models)
+        ctx.grid_changed.connect(self.update_pulse_models)
+        self.update_pulse_models()  # fills the list and calls _model_changed
+
+    def _add_tooltips(self):
+        """Hover text for every option, on the caption and on the field."""
+        tips = {
+            self.batch_spin: "FCN: how many images the network processes at once. A larger value "
+                "is faster but uses more memory; it does not change the result.",
+            self.crop_spin: "FCN: side of the square window cut from the centre of each image "
+                "(in pixels) and given to the network. 200 matches the training of the supplied "
+                "weights; the heart should lie inside it.",
+            self.dataset_combo: "Dataset the CineMA segmentation head was fine-tuned on:\n"
+                "ACDC: Automatic Cardiac Diagnosis Challenge (single centre, healthy and "
+                "diseased hearts).\n"
+                "M&Ms: Multi-Centre, Multi-Vendor and Multi-Disease Cardiac Image Segmentation "
+                "challenge (scanners from several vendors and hospitals).\n"
+                "M&Ms2: Multi-Disease, Multi-View and Multi-Centre Right Ventricular "
+                "Segmentation in Cardiac MRI challenge.",
+            self.seed_combo: "The same network was trained three times on the same data, each time "
+                "starting from a different random seed (0, 1 or 2): the random starting values "
+                "and data order differ, so the three copies give slightly different outlines. "
+                "None is better in general; pick one and keep it for comparable results.",
+            self.orient_combo: self.orient_combo.toolTip(),
+            self.pulse_fold_combo: "PULSE: 'All folds' averages the 5 models trained on different "
+                "data splits (best, slowest). A single fold is about 5 times faster but slightly "
+                "less stable.",
+            self.pulse_flip_check: "PULSE: also predicts on flipped copies of each image and "
+                "averages them (test-time augmentation). Smoother outlines, about 4 times slower.",
+            self.reverse_check: "CineMA/PULSE: give the slices to the network from apex to base "
+                "instead of base to apex. Tick it if the result looks upside down along the "
+                "long axis.",
+            self.keep_check: "CineMA/PULSE: after segmentation, discard small separate pieces "
+                "and keep only the largest connected left-ventricle region in each phase.",
+        }
+        for widget, text in tips.items():
+            widget.setToolTip(text)
+            caption = self.form.labelForField(widget)
+            if caption is not None:
+                caption.setToolTip(text)
+
+    def update_pulse_models(self, *_):
+        """List the PULSE models the Weights path of the Setup tab offers: a folder of folds gives
+        'All folds' + each fold; one checkpoint (a fold folder or .pth file) gives just that fold."""
+        info = pulse_weights_info(self.ctx.pulse_weights)
+        self.pulse_info = info
+        previous = self.pulse_fold_combo.currentData()
+        self.pulse_fold_combo.blockSignals(True)
+        self.pulse_fold_combo.clear()
+        if info["kind"] == "single":
+            fold = info["fold"]
+            self.pulse_fold_combo.addItem(
+                f"Fold {fold} only (selected on the Setup tab)" if fold is not None
+                else "Single checkpoint (selected on the Setup tab)", None)
+        else:
+            folds = info["folds"] or list(range(5))  # unknown: offer the usual five
+            count = info["count"] or 5
+            self.pulse_fold_combo.addItem(f"All folds ({count}-model ensemble)", None)
+            for fold in folds:
+                self.pulse_fold_combo.addItem(f"Fold {fold} only (faster)", fold)
+            index = self.pulse_fold_combo.findData(previous) if previous is not None else 0
+            self.pulse_fold_combo.setCurrentIndex(max(index, 0))
+        self.pulse_fold_combo.blockSignals(False)
         self._model_changed()
+
+    def update_slot_names(self, *_):
+        """Show the patient / model names typed on the Setup tab in the 'Segment images of patient' list."""
+        for index, key in enumerate(RESULT_KEYS):
+            self.result_combo.setItemText(index, slot_name(self.ctx, key))
+            self.result_combo.setItemData(index, name_html(slot_name(self.ctx, key)), RICH_ROLE)
+
+    def _set_needed(self, widgets, needed):
+        """Enable (needed) or clearly grey out (not needed) these rows, caption included."""
+        for widget in widgets:
+            widget.setEnabled(needed)
+            caption = self.form.labelForField(widget)  # None for the check boxes
+            if caption is not None:
+                caption.setEnabled(needed)
 
     def _model_changed(self, *_):
         model = MODEL_KEYS[self.model_combo.currentIndex()]
-        for widget in (self.crop_spin, self.batch_spin):
-            widget.setEnabled(model == MODEL_FCN)
-        for widget in (self.dataset_combo, self.seed_combo):
-            widget.setEnabled(model == MODEL_CINEMA)
-        for widget in (self.pulse_fold_combo, self.pulse_flip_check):
-            widget.setEnabled(model == MODEL_PULSE)
-        for widget in (self.orient_combo, self.reverse_check, self.keep_check):
-            widget.setEnabled(model != MODEL_FCN)
-        self.model_note.setText({MODEL_FCN: self.FCN_NOTE, MODEL_CINEMA: self.CINEMA_NOTE,
-                                 MODEL_PULSE: self.PULSE_NOTE}[model])
+        self._set_needed((self.crop_spin, self.batch_spin), model == MODEL_FCN)
+        self._set_needed((self.dataset_combo, self.seed_combo), model == MODEL_CINEMA)
+        self._set_needed((self.pulse_flip_check,), model == MODEL_PULSE)
+        # one selected checkpoint leaves nothing to choose, so the list is greyed out then
+        self._set_needed((self.pulse_fold_combo,),
+                         model == MODEL_PULSE and getattr(self, "pulse_info", {}).get("kind") != "single")
+        self._set_needed((self.orient_combo, self.reverse_check, self.keep_check), model != MODEL_FCN)
 
     def make_job(self):
         ctx = self.ctx
         model = MODEL_KEYS[self.model_combo.currentIndex()]
         slot = self.result_combo.currentData()  # the slot's own images are segmented
-        source = Path(slot_raw(ctx, slot)) if self.source_combo.currentIndex() == 0 \
-            else Path(slot_reorg(ctx, slot)) / "SAX"
+        if not slot_reorg(ctx, slot):
+            raise ValueError(f"The re-organised folder of {slot_name(ctx, slot)} is not set. "
+                             "Set it on the Setup tab.")
+        source = Path(slot_reorg(ctx, slot)) / "SAX"  # the images made by Re-Organise
         if not source.is_dir():
-            raise ValueError(f"Image folder of slot {slot} ({slot_name(ctx, slot)}) not found:\n"
-                             f"{source}\n\nSet it on the Setup tab.")
+            raise ValueError(f"The re-organised SAX folder of {slot_name(ctx, slot)} was not found:\n"
+                             f"{source}\n\nRun Re-Organise for this patient first, and check the "
+                             "re-organised folder on the Setup tab.")
         structure = self.structure_combo.currentData()
         if model == MODEL_FCN:
             wanted = []
@@ -1509,37 +1660,65 @@ class SegmentTab(TaskTab):
                 wanted += [("RV outer weights", ctx.rv_outer_weights),
                            ("RV inner weights", ctx.rv_inner_weights)]
             for label, path in wanted:
-                if not Path(path).is_file():
-                    raise ValueError(f"{label} file not found:\n{path}\n\nSet it on the Setup tab.")
+                problem = check_h5_file(path)
+                if problem:
+                    raise ValueError(f"{label} file: {problem}\n{path}\n\n"
+                                     "Set a valid Keras .h5 weights file on the Setup tab.")
+            paths = [str(Path(p).resolve()) for _, p in wanted]
+            if len(set(paths)) < len(paths):
+                raise ValueError("Two of the FCN weights fields point to the same file. "
+                                 "Check the outer / inner and LV / RV files on the Setup tab.")
 
-        if model == MODEL_PULSE and not Path(ctx.pulse_weights).exists():
-            raise ValueError(f"PULSE weights folder not found:\n{ctx.pulse_weights}\n\n"
-                             "Set it on the Setup tab (folder with fold_0/best_model.pth ... "
-                             "fold_4/best_model.pth).")
+        if model == MODEL_PULSE:
+            problem, folds = check_pulse_weights(ctx.pulse_weights)
+            if problem:
+                raise ValueError(f"PULSE weights: {problem}\n{ctx.pulse_weights}\n\n"
+                                 "Set it on the Setup tab (folder with fold_0/best_model.pth ... "
+                                 "fold_4/best_model.pth).")
+            fold = self.pulse_fold_combo.currentData()  # None for 'All folds' and a single checkpoint
+            if fold is not None and folds and fold not in folds:  # only when fold numbers are known
+                raise ValueError(f"No checkpoint for fold {fold} in {ctx.pulse_weights}\n"
+                                 f"(folds found: {', '.join(map(str, folds))}).")
 
         target = ctx.result_dir(self.result_combo.currentData())
         if not str(target).strip():
             raise ValueError("The result folder is empty - set it on the Setup tab.")
-        existing = list_phases(target) if Path(target).is_dir() else []
-        if structure == STRUCTURE_RV:
-            existing_rv = list_rv_phases(target) if existing else []
-            if existing_rv and QMessageBox.question(
+        Path(target).mkdir(parents=True, exist_ok=True)  # a missing Results folder is created
+        folder_exists = Path(target).is_dir()
+        if folder_exists and structure != STRUCTURE_BOTH:
+            # one model per patient: the other ventricle of this result must come from the same model
+            other_name, other_file = (("right", RV_NPZ_FILENAME) if structure == STRUCTURE_LV
+                                      else ("left", NPZ_FILENAME))
+            used = stored_model_family(target, other_file)
+            if used is not None and used != MODEL_LABELS[model]:
+                this_name = "left" if structure == STRUCTURE_LV else "right"
+                raise ValueError(
+                    f"The {other_name} ventricle of {slot_name(ctx, slot)} was segmented with {used}, "
+                    f"so the {this_name} ventricle cannot be segmented with {MODEL_LABELS[model]}: "
+                    "one patient must use one model for both ventricles.\n\n"
+                    f"Choose {used}, or choose 'LV and RV' to redo both ventricles with "
+                    f"{MODEL_LABELS[model]}, or save to the other result.")
+        existing_lv = list_lv_phases(target) if folder_exists and structure != STRUCTURE_RV else []
+        existing_rv = list_rv_phases(target) if folder_exists and structure != STRUCTURE_LV else []
+        if existing_lv or existing_rv:
+            parts = []
+            if existing_lv:
+                parts.append(f"{len(existing_lv)} left-ventricle phases (displacement files will be "
+                             "out of date)")
+            if existing_rv:
+                parts.append(f"{len(existing_rv)} right-ventricle phases")
+            if QMessageBox.question(
                     self, APP_NAME,
-                    f"{len(existing_rv)} phases already have a right-ventricle result in:\n{target}\n\n"
-                    "They will be overwritten (the left-ventricle result is kept).\n\nContinue?"
-            ) != QMessageBox.Yes:
+                    "These already exist in:\n" + str(target) + "\n\n" + "\n".join(parts)
+                    + "\n\nThey will be overwritten (the structure you did not choose is kept).\n"
+                    "To keep them, cancel and save to the other result (or change the folder on "
+                    "the Setup tab).\n\nContinue?") != QMessageBox.Yes:
                 return None
-        elif existing and QMessageBox.question(
-                self, APP_NAME,
-                f"{len(existing)} segmented phases already exist in:\n{target}\n\n"
-                "They will be overwritten, and any displacement files will be out of date.\n"
-                "To keep them, cancel and save to the other result (or change the folder on the "
-                "Setup tab).\n\nContinue?") != QMessageBox.Yes:
-            return None
 
         args = (source, target, model, ctx.outer_weights, ctx.inner_weights,
                 ctx.gpu, self.crop_spin.value(), self.batch_spin.value(),
-                self.require_sax.isChecked(), self.csv_check.isChecked(),
+                True,  # only short-axis series are used (is_short_axis)
+                self.csv_check.isChecked(),
                 self.dataset_combo.currentData(), self.seed_combo.currentData(),
                 self.orient_combo.currentIndex(), self.reverse_check.isChecked(),
                 self.keep_check.isChecked(),
