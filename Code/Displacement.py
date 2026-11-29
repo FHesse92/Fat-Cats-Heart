@@ -252,31 +252,56 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
 
     import hashlib
 
+    file_hashes = {}
+
+    def content_hash(path):
+        """SHA-1 of a file's bytes (cached for this run): unlike a time stamp it does not change
+        when the file is copied, synced or backed up."""
+        if path not in file_hashes:
+            digest = hashlib.sha1()
+            try:
+                with open(path, "rb") as handle:
+                    for block in iter(lambda: handle.read(1 << 20), b""):
+                        digest.update(block)
+            except OSError:
+                digest.update(b"missing")
+            file_hashes[path] = digest.hexdigest()
+        return file_hashes[path]
+
     def signature(seg_file, phase, reference):
-        """Fingerprint of the inputs: the segmentation files of the reference and of this phase
-        (name, size, time stamp) and the images they point to. A re-segmentation changes it."""
+        """Fingerprint of the inputs: the segmentation files of the reference and of this phase.
+        A re-segmentation changes it; copying the files does not."""
         digest = hashlib.sha1()
         for p in (reference, phase):
-            f = grid_dir / f"Phase_{p:02d}" / seg_file
-            info = f.stat() if f.is_file() else None
-            digest.update(f"{p}|{seg_file}|{info.st_size if info else 0}|"
-                          f"{info.st_mtime_ns if info else 0}".encode())
-        return digest.hexdigest()
+            digest.update(f"{p}|{content_hash(grid_dir / f'Phase_{p:02d}' / seg_file)}".encode())
+        return "v2:" + digest.hexdigest()  # v2: content-based (v1 used time stamps)
 
-    def up_to_date(path, reference, sig, ref):
+    def stale_reason(path, reference, sig, ref):
+        """None when the file is up to date, otherwise why it has to be computed again."""
         if not path.is_file():
-            return False
+            return "no file yet"
         try:
             with np.load(path, allow_pickle=False) as d:
-                return ("source_signature" in d and str(d["source_signature"]) == sig
-                        and np.allclose(d["spacing"], ref["spacing"])
-                        and np.allclose(d["origin"], ref["origin"])
-                        and int(d["reference_phase"]) == reference
-                        and int(d["demons_iterations"]) == int(iterations)
-                        and abs(float(d["demons_smoothing"]) - float(smoothing)) < 1e-9
-                        and (not compute_inverse or "inverse_displacement" in d))
-        except Exception:  # noqa: BLE001
-            return False
+                if "source_signature" not in d:
+                    return "file made by an older version (no fingerprint)"
+                if not str(d["source_signature"]).startswith("v2:"):
+                    return "file made by the previous version (different fingerprint format)"
+                if str(d["source_signature"]) != sig:
+                    return "the segmentation changed since it was computed"
+                if not (np.allclose(d["spacing"], ref["spacing"])
+                        and np.allclose(d["origin"], ref["origin"])):
+                    return "image grid differs from the stored one"
+                if int(d["reference_phase"]) != reference:
+                    return f"stored reference phase is {int(d['reference_phase']):02d}, now {reference:02d}"
+                if int(d["demons_iterations"]) != int(iterations):
+                    return "different number of iterations"
+                if abs(float(d["demons_smoothing"]) - float(smoothing)) >= 1e-9:
+                    return "different smoothing"
+                if compute_inverse and "inverse_displacement" not in d:
+                    return "inverse fields are missing"
+        except Exception as error:  # noqa: BLE001
+            return f"file could not be read ({error})"
+        return None
 
     all_phases = sorted(set().union(*phases_of.values()))
     for n, phase in enumerate(all_phases):
@@ -312,9 +337,12 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
                 ctl.log(f"{tag} phase {phase:02d}: reference (zero displacement)")
                 continue
 
-            if skip_existing and up_to_date(out_path, reference, sig, ref):
-                ctl.log(f"{tag} phase {phase:02d}: up to date, skipped")
-                continue
+            if skip_existing:
+                reason = stale_reason(out_path, reference, sig, ref)
+                if reason is None:
+                    ctl.log(f"{tag} phase {phase:02d}: up to date, skipped")
+                    continue
+                ctl.log(f"{tag} phase {phase:02d}: computing again ({reason})")
 
             moving_geometry = load_geometry(grid_dir, phase, seg_file)
             cache_key = (ref["key"], tuple(moving_geometry["source_files"]))
