@@ -42,6 +42,7 @@ from Main import (
     load_rv_phase,
     smooth_cyclic,
     slot_name,
+    stored_reference_phase,
 )
 
 from Reorganise import RICH_ROLE, RichComboBox, name_html  # drop-down that can colour one word
@@ -179,21 +180,26 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
             raise FileNotFoundError(
                 f"No {name} phases in {grid_dir}. Run Segment ({structure.upper()}) first.")
 
-    if reference is None:
-        first = structures[0]  # the left ventricle decides when both are present
-        if first == STRUCTURE_LV:
-            reference, volumes, smooth = detect_ed_phase(grid_dir, phases_of[first])
+    # One ED reference per structure: a typed phase applies to all of them; otherwise each
+    # structure uses its own end-diastolic phase (LV: largest LV cavity, RV: largest RV cavity).
+    refs = {}
+    for structure in structures:
+        if reference is not None:
+            refs[structure] = int(reference)
+            continue
+        if structure == STRUCTURE_LV:
+            refs[structure], volumes, smooth = detect_ed_phase(grid_dir, phases_of[structure])
         else:
-            reference, volumes, smooth = detect_ed_phase_rv(grid_dir, phases_of[first])
-        ctl.log(f"{first.upper()} cavity volume by phase (mm^3):")
-        for phase, volume, filtered in zip(phases_of[first], volumes, smooth):
-            marker = "  <-- AUTO ED" if phase == reference else ""
+            refs[structure], volumes, smooth = detect_ed_phase_rv(grid_dir, phases_of[structure])
+        ctl.log(f"{structure.upper()} cavity volume by phase (mm^3):")
+        for phase, volume, filtered in zip(phases_of[structure], volumes, smooth):
+            marker = "  <-- AUTO ED" if phase == refs[structure] else ""
             ctl.log(f"  Phase {phase:02d}: {volume:,.1f} (smoothed {filtered:,.1f}){marker}")
     for structure in structures:
-        if reference not in phases_of[structure]:
-            raise ValueError(f"Reference phase {reference} is not available for the "
+        if refs[structure] not in phases_of[structure]:
+            raise ValueError(f"Reference phase {refs[structure]} is not available for the "
                              f"{STRUCTURE_FILES[structure][3]} result.")
-    ctl.log(f"End-diastolic reference phase: {reference:02d}")
+        ctl.log(f"{structure.upper()} end-diastolic reference phase: {refs[structure]:02d}")
 
     def make_image(array, spacing, direction, origin):
         image = sitk.GetImageFromArray(array.astype(np.float32))
@@ -227,7 +233,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
     # the reference (ED) volume of each structure; shared when both use the same images
     reference_of, intensity_cache = {}, {}
     for structure in structures:
-        geometry = load_geometry(grid_dir, reference, STRUCTURE_FILES[structure][0])
+        geometry = load_geometry(grid_dir, refs[structure], STRUCTURE_FILES[structure][0])
         key = tuple(geometry["source_files"])
         if key not in intensity_cache:
             intensity_cache[key] = intensity(geometry["source_files"])
@@ -238,17 +244,34 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
             "key": key, "array": array, "spacing": spacing, "direction": direction,
             "origin": origin, "fixed": make_image(array, spacing, direction, origin)}
 
-    meta = dict(reference_phase=np.int32(reference),
-                demons_iterations=np.int32(iterations),
-                demons_smoothing=np.float64(smoothing),
-                has_inverse=np.bool_(compute_inverse))
+    def meta_of(structure):
+        return dict(reference_phase=np.int32(refs[structure]),
+                    demons_iterations=np.int32(iterations),
+                    demons_smoothing=np.float64(smoothing),
+                    has_inverse=np.bool_(compute_inverse))
 
-    def up_to_date(path):
+    import hashlib
+
+    def signature(seg_file, phase, reference):
+        """Fingerprint of the inputs: the segmentation files of the reference and of this phase
+        (name, size, time stamp) and the images they point to. A re-segmentation changes it."""
+        digest = hashlib.sha1()
+        for p in (reference, phase):
+            f = grid_dir / f"Phase_{p:02d}" / seg_file
+            info = f.stat() if f.is_file() else None
+            digest.update(f"{p}|{seg_file}|{info.st_size if info else 0}|"
+                          f"{info.st_mtime_ns if info else 0}".encode())
+        return digest.hexdigest()
+
+    def up_to_date(path, reference, sig, ref):
         if not path.is_file():
             return False
         try:
             with np.load(path, allow_pickle=False) as d:
-                return (int(d["reference_phase"]) == reference
+                return ("source_signature" in d and str(d["source_signature"]) == sig
+                        and np.allclose(d["spacing"], ref["spacing"])
+                        and np.allclose(d["origin"], ref["origin"])
+                        and int(d["reference_phase"]) == reference
                         and int(d["demons_iterations"]) == int(iterations)
                         and abs(float(d["demons_smoothing"]) - float(smoothing)) < 1e-9
                         and (not compute_inverse or "inverse_displacement" in d))
@@ -267,6 +290,9 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
             tag = structure.upper()
             out_path = grid_dir / f"Phase_{phase:02d}" / out_name
             ref = reference_of[structure]
+            reference = refs[structure]
+            sig = signature(seg_file, phase, reference)
+            meta = {**meta_of(structure), "source_signature": np.asarray(sig)}
 
             if phase == reference:
                 shape = ref["array"].shape
@@ -286,7 +312,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
                 ctl.log(f"{tag} phase {phase:02d}: reference (zero displacement)")
                 continue
 
-            if skip_existing and up_to_date(out_path):
+            if skip_existing and up_to_date(out_path, reference, sig, ref):
                 ctl.log(f"{tag} phase {phase:02d}: up to date, skipped")
                 continue
 
@@ -295,7 +321,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
             if cache_key in computed:
                 arrays, message = computed[cache_key]
                 np.savez_compressed(out_path, **arrays, **meta)
-                ctl.log(f"{tag} phase {phase:02d}: same images as the other structure, "
+                ctl.log(f"{tag} phase {phase:02d}: same registration as the other structure, "
                         f"registration reused; saved {out_path.name}")
                 continue
 
@@ -335,7 +361,7 @@ def run_displacement(ctl, grid_dir, reference, iterations, smoothing,
 
     ctl.progress(len(all_phases), len(all_phases))
     ctl.log("\nRegistration finished. Inspect the fields before interpreting them physiologically.")
-    return {"reference": reference}
+    return {"reference": refs[structures[0]], "references": dict(refs)}
 
 
 # ============================================================

@@ -30,6 +30,7 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, QRectF, QTimer, QUrl, Qt, pyqt
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QSplitter,
+    QToolTip,
     QApplication,
     QBoxLayout,
     QCheckBox,
@@ -59,6 +60,7 @@ from Main import (
     APP_NAME,
     DISPLACEMENT_FILENAME,
     PHASE_MATCH_MODES,
+    RV_DISPLACEMENT_FILENAME,
     PhaseMatcher,
     RESULT_KEYS,
     calculate_voxel_spacing,
@@ -68,6 +70,7 @@ from Main import (
     list_lv_phases,
     list_phases,
     load_phase,
+    phase_times,
     same_patient,
     shared_phases,
     slot_name,
@@ -576,6 +579,77 @@ def ejection_fraction_summary(volumes, ed_index):
     return edv, esv, es_index, fraction
 
 
+MYOCARDIAL_DENSITY = 1.05  # g/mL, the usual density of myocardium
+
+
+def dicom_heart_rate(source_files):
+    """Heart rate (bpm) recorded in the DICOM header of the first readable file: Heart Rate
+    (0018,1088), else 60 000 / Nominal Interval (0018,1062, ms). None when neither is there."""
+    try:
+        import pydicom
+    except Exception:  # noqa: BLE001
+        return None
+    for name in source_files or []:
+        path = Path(str(name))
+        if not path.is_file():
+            continue
+        try:
+            header = pydicom.dcmread(str(path), stop_before_pixels=True)
+            rate = float(getattr(header, "HeartRate", 0) or 0)
+            if rate > 0:
+                return rate
+            interval = float(getattr(header, "NominalInterval", 0) or 0)
+            return 60000.0 / interval if interval > 0 else None
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def heart_kpis(volumes, ed_index, myocardium_mm3=None, times_ms=None, frames=None, header_rate=None):
+    """Left-ventricle summary numbers (volumes in mL, mass in g) from the cavity volume of every
+    frame (mm^3), the ED frame index, the myocardial volume at ED (mm^3) and the trigger times (ms).
+    Anything that cannot be worked out is None."""
+    edv, esv, es_index, fraction = ejection_fraction_summary(volumes, ed_index)
+    edv_ml, esv_ml = edv / 1000.0, esv / 1000.0
+    stroke = edv_ml - esv_ml
+    rate = None
+    if times_ms is not None and len(times_ms) >= 2:
+        step = float(np.median(np.diff(np.sort(np.asarray(times_ms, dtype=np.float64)))))
+        if step > 0:  # the frames cover one heart beat: R-R interval = frame spacing x frames
+            rate = 60000.0 / (step * len(times_ms))
+    mass = None if myocardium_mm3 is None else myocardium_mm3 / 1000.0 * MYOCARDIAL_DENSITY
+    return {
+        "EDV_FRAME": None if frames is None else int(frames[int(ed_index)]),
+        "ESV_FRAME": None if frames is None else int(frames[es_index]),
+        "EDV": edv_ml, "ESV": esv_ml, "SV": stroke, "EF": fraction, "HR": rate,
+        "CO": None if rate is None else stroke * rate / 1000.0,
+        "HR_DICOM": header_rate,
+        "CO_DICOM": None if not header_rate else stroke * header_rate / 1000.0,
+        "LVM": mass,
+        "CONC": None if mass is None or edv_ml <= 0 else mass / edv_ml,
+    }
+
+
+KPI_ROWS = (
+    ("EDV", "End-diastolic volume (EDV) [mL]", "{:.1f}",
+     "Cavity volume of the left ventricle at end diastole (largest volume)."),
+    ("ESV", "End-systolic volume (ESV) [mL]", "{:.1f}",
+     "Cavity volume at end systole (smallest volume)."),
+    ("SV", "Stroke volume (SV) [mL]", "{:.1f}", "EDV - ESV: the blood pumped out per beat."),
+    ("EF", "Ejection fraction (EF) [%]", "{:.1f}", "SV / EDV x 100."),
+    ("HR", "Heart rate from trigger times (HR) [bpm]", "{:.0f}",
+     "Estimated from the trigger times: 60 000 ms / (frame spacing x number of frames)."),
+    ("HR_DICOM", "Heart rate from DICOM header (HR) [bpm]", "{:.0f}",
+     "Recorded by the scanner: Heart Rate (0018,1088) or 60 000 / Nominal Interval (0018,1062)."),
+    ("CO", "Cardiac output from trigger-time HR (CO) [L/min]", "{:.2f}", "SV x trigger-time heart rate."),
+    ("CO_DICOM", "Cardiac output from DICOM HR (CO) [L/min]", "{:.2f}", "SV x DICOM heart rate."),
+    ("LVM", "Myocardial mass (LVM) [g]", "{:.1f}",
+     "LV wall volume at ED x 1.05 g/mL. Papillary muscles are not part of the segmentation, so "
+     "this is the compact wall only."),
+    ("CONC", "Mass-to-volume ratio (concentricity) [g/mL]", "{:.2f}", "LVM / EDV."),
+)
+
+
 def nearest_frame_index(frames, value):
     """Index of the frame number in `frames` closest to `value`."""
     frames = np.asarray(frames, dtype=np.float64)
@@ -596,7 +670,7 @@ class EfPlot(QWidget):
         self.names = {}
         self.x_mode = "frame"  # 'frame' or 'cycle' (0 = ED, 1 = ES, 2 = ED again)
         self.setMinimumHeight(170)
-        self.setMouseTracking(False)
+        self.setMouseTracking(True)  # hovering a curve point shows its exact value
 
     def set_data(self, curves, cursors, names, x_mode="frame"):
         self.curves, self.cursors, self.names, self.x_mode = curves, cursors, names, x_mode
@@ -645,9 +719,35 @@ class EfPlot(QWidget):
         if self.curves:
             self.frame_picked.emit(self.frame_at(event.x()))
 
+    def point_at(self, x, y, radius=10.0):
+        """(key, x value, ef %) of the curve point nearest to the pixel (x, y), or None."""
+        rect = self._plot_rect()
+        (x0, x1), (y0, y1) = self._ranges()
+        best, best_distance = None, radius
+        for key, (frames, values) in self.curves.items():
+            for f, v in zip(frames, values):
+                px = rect.left() + (f - x0) / (x1 - x0) * rect.width()
+                py = rect.bottom() - (v - y0) / (y1 - y0) * rect.height()
+                distance = ((px - x) ** 2 + (py - y) ** 2) ** 0.5
+                if distance <= best_distance:
+                    best, best_distance = (key, float(f), float(v)), distance
+        return best
+
+    def hover_text(self, point):
+        key, x, value = point
+        return f"{value:.2f} %"
+
     def mouseMoveEvent(self, event):
-        if self.curves and event.buttons() & Qt.LeftButton:
+        if not self.curves:
+            return
+        if event.buttons() & Qt.LeftButton:
             self.frame_picked.emit(self.frame_at(event.x()))
+            return
+        point = self.point_at(event.x(), event.y())
+        if point is None:
+            QToolTip.hideText()
+        else:
+            QToolTip.showText(event.globalPos(), self.hover_text(point), self)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -838,6 +938,65 @@ class LegendBar(QWidget):
             self._row.addWidget(entry)
         self._row.addStretch(1)
         self.setVisible(bool(entries))
+
+
+class KpiDialog(QDialog):
+    """Heart KPI Summary: a table of left-ventricle numbers (one column per result) above the
+    ejection-fraction plot, which lives here and not in the main window."""
+
+    def __init__(self, parent, ef_panel):
+        super().__init__(parent)
+        self.setWindowTitle("Heart KPI Summary")
+        self.setModal(False)
+        self.resize(760, 640)
+        layout = QVBoxLayout(self)
+        self.table = QGridLayout()
+        self.table.setHorizontalSpacing(4)
+        self.table.setVerticalSpacing(3)
+        layout.addLayout(self.table)
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        ef_panel.setMaximumHeight(16777215)
+        ef_panel.setMinimumHeight(300)
+        layout.addWidget(ef_panel, 1)
+
+    def show_values(self, names, kpis, note=""):
+        """names: patient names; kpis: one heart_kpis() dict (or None) per name."""
+        while self.table.count():
+            item = self.table.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        head = QLabel("Left ventricle")
+        head.setStyleSheet("font-weight: bold;")
+        self.table.addWidget(head, 0, 0)
+        for column, name in enumerate(names, start=1):
+            label = QLabel(name_html(name))
+            label.setAlignment(Qt.AlignCenter)
+            label.setStyleSheet("QLabel { color: #8b0000; }")
+            self.table.addWidget(label, 0, column)
+        rows = [r for r in KPI_ROWS  # DICOM rows only when some result has the header values
+                if not r[0].endswith("_DICOM") or any(v and v.get(r[0]) for v in kpis)]
+        for row, (key, text, fmt, tip) in enumerate(rows, start=1):
+            title = QLabel(text)
+            title.setToolTip(tip)
+            self.table.addWidget(title, row, 0)
+            for column, values in enumerate(kpis, start=1):
+                value = None if values is None else values.get(key)
+                text = "n/a" if value is None else fmt.format(value)
+                frame = None if values is None else values.get(key + "_FRAME")
+                if value is not None and frame is not None:
+                    text += f"  (frame {frame:02d})"
+                label = QLabel(text)
+                label.setAlignment(Qt.AlignCenter)
+                label.setMinimumWidth(110)
+                label.setStyleSheet(BOX_STYLE)
+                label.setToolTip(tip)
+                self.table.addWidget(label, row, column)
+        self.table.setColumnStretch(0, 2)
+        for column in range(1, len(names) + 1):
+            self.table.setColumnStretch(column, 1)
+        self.note.setText(note)
 
 
 class ColourScaleDialog(QDialog):
@@ -1060,11 +1219,6 @@ class ViewerTab(QWidget):
         layout.addWidget(self.close_ends_check)
 
 
-        self.ef_check = QCheckBox("Show ejection-fraction plot")
-        self.ef_check.setChecked(True)
-        self.ef_check.stateChanged.connect(lambda *_: self.ef_panel.setVisible(self.ef_check.isChecked()))
-        display.addWidget(self.ef_check)
-
         def button(text, slot, box=None):
             b = QPushButton(text)
             b.clicked.connect(lambda *_: slot())
@@ -1157,14 +1311,16 @@ class ViewerTab(QWidget):
         self.ef_label = QLabel("")
         self.ef_label.setWordWrap(True)
         ef_layout.addWidget(self.ef_label)
-        self.ef_panel.setMaximumHeight(330)
+        self.kpi_dialog = KpiDialog(self, self.ef_panel)  # the plot now lives in this window
         # Below the 3D view: Information and the ejection-fraction plot in a scroll area, with a
         # draggable splitter so the 3D view can be made bigger.
         lower = QWidget()
         lower_layout = QVBoxLayout(lower)
         lower_layout.setContentsMargins(0, 0, 0, 0)
         lower_layout.addWidget(self.info_box)
-        lower_layout.addWidget(self.ef_panel)
+        self.kpi_button = QPushButton("Heart KPI Summary")
+        self.kpi_button.clicked.connect(lambda *_: self.open_kpi_summary())
+        lower_layout.addWidget(self.kpi_button)
         lower_layout.addStretch()
         self.lower_scroll = QScrollArea()
         self.lower_scroll.setWidgetResizable(True)
@@ -1281,9 +1437,28 @@ class ViewerTab(QWidget):
         return cached(self.phase_cache, (result, phase),
                       lambda: load_phase(self._folder(result), phase), 6)
 
-    def _displacement(self, result, phase, inverse):
-        return cached(self.disp_cache, (result, phase, inverse),
-                      lambda: self.load_displacement(result, phase, inverse), 4)
+    def _displacement(self, result, phase, inverse, structure="lv"):
+        return cached(self.disp_cache, (result, phase, inverse, structure),
+                      lambda: self.load_displacement(result, phase, inverse, structure), 6)
+
+    def _rv_reference(self, result):
+        """ED phase of the right ventricle: the one stored in its displacement files (so a field
+        computed on its own, with its own ED, always matches), else the LV's ED phase."""
+        key = ("rv", result)
+        if key not in self.references:
+            found = None
+            for phase in self.phases_by_result.get(result) or []:
+                path = Path(self._folder(result)) / f"Phase_{phase:02d}" / RV_DISPLACEMENT_FILENAME
+                if path.is_file():
+                    try:
+                        with np.load(path, allow_pickle=False) as data:
+                            if "reference_phase" in data:
+                                found = int(data["reference_phase"])
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+            self.references[key] = found if found is not None else self._reference(result)
+        return self.references[key]
 
     def _strain_fields(self, result, phase):
         def compute():
@@ -1292,9 +1467,11 @@ class ViewerTab(QWidget):
                 forward, self._phase(result, self._reference(result)), displacement_sign=1.0)
         return cached(self.strain_cache, (result, phase), compute, 3)
 
-    def load_displacement(self, result, phase_index, inverse=False):
-        """Forward (ED->phase) or inverse (phase->ED) displacement data of one result."""
-        path = Path(self._folder(result)) / f"Phase_{phase_index:02d}" / DISPLACEMENT_FILENAME
+    def load_displacement(self, result, phase_index, inverse=False, structure="lv"):
+        """Forward (ED->phase) or inverse (phase->ED) displacement data of one result
+        (structure 'lv' or 'rv': each has its own file)."""
+        filename = RV_DISPLACEMENT_FILENAME if structure == "rv" else DISPLACEMENT_FILENAME
+        path = Path(self._folder(result)) / f"Phase_{phase_index:02d}" / filename
         if not path.is_file():
             raise FileNotFoundError(
                 f"Displacement field of result {result} not found: {path}\n"
@@ -1316,7 +1493,7 @@ class ViewerTab(QWidget):
             direction = data[f"{prefix}direction"].astype(np.float64).reshape(3, 3)
             origin = data[f"{prefix}origin"].astype(np.float64)
 
-        reference = self._reference(result)
+        reference = self._rv_reference(result) if structure == "rv" else self._reference(result)
         if stored_reference is not None and stored_reference != reference:
             raise ValueError(
                 f"{path.name} was calculated relative to phase {stored_reference:02d}, but the "
@@ -1500,6 +1677,60 @@ class ViewerTab(QWidget):
             self.volume_cache[result] = np.asarray(cavity_volumes(self._folder(result), phases))
         return self.volume_cache[result]
 
+    def kpis_for(self, result):
+        """heart_kpis() of one result, or None when it has no left ventricle."""
+        phases = list(self.phases_by_result.get(result) or [])
+        folder = self._folder(result)
+        if not phases or not list_lv_phases(folder):
+            return None
+        volumes = self._volumes(result)
+        reference = self._reference(result)
+        ed_index = phases.index(reference) if reference in phases else int(np.argmax(volumes))
+        myocardium = None
+        try:
+            data = self._phase(result, phases[ed_index])
+            sx, sy, sz = calculate_voxel_spacing(data["x"], data["y"], data["z"])
+            myocardium = float(np.count_nonzero(data["myocardium"])) * sx * sy * sz
+        except Exception as error:  # noqa: BLE001 - the other numbers are still useful
+            print("Myocardial mass not available:", error)
+        try:
+            times = phase_times(folder, phases)
+        except Exception:  # noqa: BLE001
+            times = None
+        header_rate = None
+        try:
+            header_rate = dicom_heart_rate(self._phase(result, phases[ed_index]).get("source_files"))
+        except Exception:  # noqa: BLE001
+            pass
+        return heart_kpis(volumes, ed_index, myocardium, times, phases, header_rate)
+
+    def refresh_kpis(self):
+        dialog = getattr(self, "kpi_dialog", None)
+        if dialog is None:
+            return
+        results = self.active_results() if self.phases else []
+        names, values, problems = [], [], []
+        for result in results:
+            names.append(slot_name(self.ctx, result))
+            try:
+                values.append(self.kpis_for(result))
+            except Exception as error:  # noqa: BLE001
+                values.append(None)
+                problems.append(f"{names[-1]}: {error}")
+        note = ("The trigger-time heart rate is an estimate (it assumes the frames cover one whole "
+                "beat); the DICOM one is what the scanner recorded, when present. Mass assumes "
+                f"{MYOCARDIAL_DENSITY} g/mL. Hover over a row for its definition. Values that "
+                "cannot be worked out show n/a.")
+        if problems:
+            note += "\n" + "\n".join(problems)
+        dialog.show_values(names, values, note)
+
+    def open_kpi_summary(self):
+        self.refresh_kpis()
+        self.kpi_dialog.show()
+        self.kpi_dialog.raise_()
+        self.kpi_dialog.activateWindow()
+
     def update_ef_plot(self, results, shown):
         """Redraw the ejection-fraction curves and report EDV, ESV and the overall EF."""
         if getattr(self, "ef_plot", None) is None:
@@ -1533,7 +1764,9 @@ class ViewerTab(QWidget):
             curves, cursors, names = {}, {}, {}
             lines = [f"Ejection fraction not available: {error}"]
         self.ef_plot.set_data(curves, cursors, names, self._ef_mode())
-        self.ef_label.setText("\n".join(lines))
+        problem = "\n".join(lines) if not curves else ""  # the numbers are in the table now
+        self.ef_label.setText(problem)
+        self.ef_label.setVisible(bool(problem))
         self._sync_ef_slider()
 
     def selected_surfaces(self):
@@ -1772,20 +2005,21 @@ class ViewerTab(QWidget):
             self._apply_bar_geometry()  # where the user left the colour bar, or the size typed
         return actor
 
-    def _add_rv_surfaces(self, results, shown, mode, rv_parts, geometry_source, offset, thin=False):
+    def _add_rv_surfaces(self, results, shown, mode, rv_parts, geometry_source, offset, thin=False,
+                         colouring=None, show_bar=False):
         """Right-ventricle surfaces (rv_parts: 'RV Wall' and/or 'RV Cavity') of every shown result
         that has one. Returns info lines."""
         self.rv_rows = []
         if not rv_parts:  # only the LV surfaces are ticked
             return []
-        if geometry_source == "Displacement-deformed ED":
-            return ["Right ventricle: not shown (displacement is computed for the LV only)"]
+        deformed = geometry_source == "Displacement-deformed ED"
+        coloured = colouring in DISPLACEMENT_KEYS  # strain and distance colouring are LV only
         both = len(results) == 2
         lines = []
         for result in results:
             name = slot_name(self.ctx, result)
             phase = shown[result] if geometry_source == "Actual selected phase" \
-                else self._reference(result)
+                else self._rv_reference(result)
             data = self._phase(result, phase)
             rv = data.get("rv")
             if rv is None:
@@ -1810,11 +2044,38 @@ class ViewerTab(QWidget):
                 except Exception as error:  # noqa: BLE001 - the LV view must still render
                     lines.append(f"{name}: {part} could not be meshed: {error}")
                     continue
+                scalar = None
+                if deformed or coloured:
+                    try:
+                        vectors = self._rv_vectors(result, shown[result], geometry_source, mesh)
+                    except Exception as error:  # noqa: BLE001 - say why, keep the rest of the view
+                        lines.append(f"{name}: {part} displacement not available ({error})")
+                        if deformed:
+                            continue  # it cannot be placed without its displacement
+                        vectors = None
+                    if vectors is not None and coloured:
+                        scalar = DISPLACEMENT_KEYS[colouring]
+                        mesh[scalar] = (np.linalg.norm(vectors, axis=1) if scalar == "Displacement_Magnitude_mm"
+                                        else vectors[:, "XYZ".index(scalar.split("_")[1])]).astype(np.float32)
+                    if vectors is not None and deformed:  # deform after the scalars are sampled
+                        mesh.points = np.asarray(mesh.points).copy() + \
+                            float(self.deformation_scale_spin.value()) * vectors
                 if result == "B" and offset is not None and np.any(offset):
                     mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
                 colour = PART_COLOURS[(part, result)]
                 key = f"{PART_ACTOR[part]}_{result}"
-                if both and mode == MODE_OVERLAID and result == "B":
+                if scalar is not None and not (both and mode == MODE_OVERLAID and result == "B"):
+                    clim, cmap, title = self.scale_settings(colouring, scalar)
+                    bar = show_bar and not self.rv_rows
+                    actor = self.plotter.add_mesh(
+                        mesh, scalars=scalar, cmap=cmap, clim=clim, show_scalar_bar=bar,
+                        scalar_bar_args={"title": title, "vertical": True},
+                        opacity=0.4 if (both and mode == MODE_OVERLAID) else (0.5 if (thin and wall_wanted) else 1.0),
+                        smooth_shading=True, show_edges=False, ambient=0.25, diffuse=0.75,
+                        specular=0.4, specular_power=30, name=key)
+                    if bar:
+                        self._apply_bar_geometry()
+                elif both and mode == MODE_OVERLAID and result == "B":
                     actor = self.plotter.add_mesh(mesh, color=colour, style="wireframe",
                                                   line_width=1.5, name=key)
                 else:
@@ -1826,8 +2087,20 @@ class ViewerTab(QWidget):
                         specular=0.4, specular_power=30, name=key)
                 self.surface_actors[key] = actor
                 self.rv_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
-                                     f"{phase:02d}", "-", f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
+                                     f"{shown[result]:02d}", f"{self._rv_reference(result):02d}",
+                                     f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
         return lines
+
+    def _rv_vectors(self, result, shown_phase, geometry_source, mesh):
+        """Displacement (mm) at the vertices of an RV mesh, like the LV: on the shown phase it is
+        minus the inverse field (ED -> phase), on the ED geometry it is the forward field."""
+        if geometry_source == "Actual selected phase":
+            inverse, _ = sample_displacement_on_mesh(
+                mesh, self._displacement(result, shown_phase, True, "rv"))
+            return -inverse
+        forward, _ = sample_displacement_on_mesh(
+            mesh, self._displacement(result, shown_phase, False, "rv"))
+        return forward
 
     def fit_grid(self):
         """Draw the axis grid tightly around the surfaces on show (not around the whole scene)."""
@@ -1985,7 +2258,12 @@ class ViewerTab(QWidget):
                     thin=thin_lv and part == "LV Wall")
 
             rv_lines = self._add_rv_surfaces(results, shown, mode, rv_parts, geometry_source, offset,
-                                             thin="RV Wall" in rv_parts and "RV Cavity" in rv_parts)
+                                             thin="RV Wall" in rv_parts and "RV Cavity" in rv_parts,
+                                             colouring=colouring, show_bar=not surfaces)
+            if colouring in STRAIN_KEYS or colouring == DISTANCE_KEY:
+                if rv_parts:
+                    rv_lines.append("Right ventricle: shown in plain colour (strain and distance "
+                                    "colouring are for the LV only)")
 
             self.update_legend(surfaces, results, mode)
             self.fit_grid()
@@ -1995,11 +2273,17 @@ class ViewerTab(QWidget):
                 self.first_render = False
             self.plotter.render()
 
-            references = ", ".join(f"{r} {surfaces[(r, lv_parts[0])]['reference']:02d}"
-                                   for r in lv_results) or "none (no LV)"
+            def ed_text(r):
+                bits = []
+                if r in lv_capable:
+                    bits.append(f"LV {self._reference(r):02d}")
+                if self._phase(r, shown[r]).get("rv") is not None:
+                    bits.append(f"RV {self._rv_reference(r):02d}")
+                return f"{r}: " + ", ".join(bits) if bits else ""
+            references = "; ".join(t for t in map(ed_text, results) if t) or "none"
             pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)"
                     if len(results) == 2 and shown["A"] != shown["B"] else f"Phase {phase:02d}")
-            self.phase_label.setText(f"{pair}  |  ED reference: {references}")
+            self.phase_label.setText(pair)
             anatomical = colouring in {"Radial strain", "Circumferential strain",
                                        "Longitudinal strain"}
             strain_mode = colouring in STRAIN_KEYS
@@ -2055,8 +2339,11 @@ class ViewerTab(QWidget):
             self.distance_rows = distance_rows
             self.show_info_tables()
             self.update_ef_plot(lv_capable, shown)
+            if getattr(self, "kpi_dialog", None) is not None and self.kpi_dialog.isVisible():
+                self.refresh_kpis()
             if not lv_capable:
                 self.ef_label.setText("Ejection fraction needs a left-ventricle result.")
+                self.ef_label.setVisible(True)
             success = True
 
         except Exception as error:  # noqa: BLE001
