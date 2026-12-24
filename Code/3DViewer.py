@@ -11,6 +11,7 @@ GUI: ViewerTab (loaded by Main)
 """
 
 from html import escape
+import json
 import numpy as np
 import traceback
 
@@ -975,8 +976,9 @@ class KpiDialog(QDialog):
             label.setAlignment(Qt.AlignCenter)
             label.setStyleSheet("QLabel { color: #8b0000; }")
             self.table.addWidget(label, 0, column)
-        rows = [r for r in KPI_ROWS  # DICOM rows only when some result has the header values
-                if not r[0].endswith("_DICOM") or any(v and v.get(r[0]) for v in kpis)]
+        rows = [r for r in KPI_ROWS  # DICOM rows only when some result has them
+                if not r[0].endswith("_DICOM")
+                or any(v and v.get(r[0]) for v in kpis)]
         for row, (key, text, fmt, tip) in enumerate(rows, start=1):
             title = QLabel(text)
             title.setToolTip(tip)
@@ -987,6 +989,9 @@ class KpiDialog(QDialog):
                 frame = None if values is None else values.get(key + "_FRAME")
                 if value is not None and frame is not None:
                     text += f"  (frame {frame:02d})"
+                extra = None if values is None else values.get(key + "_NOTE")
+                if value is not None and extra:
+                    text += f"  ({extra})"
                 label = QLabel(text)
                 label.setAlignment(Qt.AlignCenter)
                 label.setMinimumWidth(110)
@@ -1078,6 +1083,8 @@ class ViewerTab(QWidget):
         self.phase_cache = OrderedDict()
         self.disp_cache = OrderedDict()
         self.strain_cache = OrderedDict()
+        self.bounds_cache = {}  # result -> box around the heart over all phases (fixed axis grid)
+        self.mesh_cache = OrderedDict()  # finished surfaces, so scrubbing back over seen phases is quick
 
         self.play_timer = QTimer(self)
         self.play_timer.timeout.connect(self.advance_phase)
@@ -1598,6 +1605,47 @@ class ViewerTab(QWidget):
         self.phase_label.setText(f"Phase {start:02d}")
         return True
 
+    def available_parts(self, phase_value=None):
+        """Surfaces that have data in at least one shown result (at the shown phase, else the first
+        phase it has): {part: True}. Used to pick something sensible when a result lacks a wall."""
+        found = set()
+        for result in self.active_results():
+            phases = self.phases_by_result.get(result) or []
+            if not phases:
+                continue
+            try:
+                phase = self._phase_of(result, phase_value) if phase_value is not None else phases[0]
+                data = self._phase(result, phase)
+                if data.get("has_lv", True):
+                    if data["myocardium"].any():
+                        found.add("LV Wall")
+                    if data["inner"].any():
+                        found.add("LV Cavity")
+                rv = data.get("rv")
+                if rv is not None:
+                    if rv["wall"].any():
+                        found.add("RV Wall")
+                    if rv["inner"].any():
+                        found.add("RV Cavity")
+            except Exception:  # noqa: BLE001 - the render reports real problems
+                continue
+        return found
+
+    def choose_surfaces(self):
+        """If none of the ticked surfaces has data (e.g. LV Wall ticked, but the result is cavity-only
+        like Rule-Based), tick the first one that has, so the viewer does not open on an empty scene."""
+        if not self.phases:
+            return
+        phase = self.phases[self.phase_slider.value()]
+        available = self.available_parts(phase)
+        if not available or any(p in available for p in self.selected_surfaces()):
+            return
+        first = next(p for p in SURFACE_PARTS if p in available)
+        for part, box in self.surface_checks.items():
+            box.blockSignals(True)
+            box.setChecked(part == first)
+            box.blockSignals(False)
+
     def refresh(self):
         """(Re)scan both result folders."""
         if self.plotter is None or not self._initialised:
@@ -1605,10 +1653,11 @@ class ViewerTab(QWidget):
         self.play_timer.stop()
         self.playing = False
         self.play_button.setText("Play cardiac cycle")
-        for cache in (self.phase_cache, self.disp_cache, self.strain_cache):
+        for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache):
             cache.clear()
         self.matcher.clear()
         self.volume_cache = {}
+        self.bounds_cache = {}
         self.references = {}
 
         wanted = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
@@ -1617,6 +1666,7 @@ class ViewerTab(QWidget):
             self.phases_by_result[result] = list_phases(folder) if folder.is_dir() else []
         self.first_render = True
         if self.compute_phases(wanted):
+            self.choose_surfaces()
             self.render()
 
     def result_mode_changed(self, *_):
@@ -1625,6 +1675,7 @@ class ViewerTab(QWidget):
         current = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
         self.first_render = True
         if self.compute_phases(current):
+            self.choose_surfaces()
             self.render()
 
     # --------------------------------------------------------
@@ -1690,7 +1741,8 @@ class ViewerTab(QWidget):
         try:
             data = self._phase(result, phases[ed_index])
             sx, sy, sz = calculate_voxel_spacing(data["x"], data["y"], data["z"])
-            myocardium = float(np.count_nonzero(data["myocardium"])) * sx * sy * sz
+            voxels = int(np.count_nonzero(data["myocardium"]))
+            myocardium = float(voxels) * sx * sy * sz if voxels else None  # no wall in the result: mass n/a
         except Exception as error:  # noqa: BLE001 - the other numbers are still useful
             print("Myocardial mass not available:", error)
         try:
@@ -1702,7 +1754,8 @@ class ViewerTab(QWidget):
             header_rate = dicom_heart_rate(self._phase(result, phases[ed_index]).get("source_files"))
         except Exception:  # noqa: BLE001
             pass
-        return heart_kpis(volumes, ed_index, myocardium, times, phases, header_rate)
+        kpis = heart_kpis(volumes, ed_index, myocardium, times, phases, header_rate)
+        return kpis
 
     def refresh_kpis(self):
         dialog = getattr(self, "kpi_dialog", None)
@@ -1780,8 +1833,29 @@ class ViewerTab(QWidget):
             return phase_data["inner"]
         return phase_data["outer"]
 
+    MESH_CACHE_LIMIT = 150  # finished surfaces kept (about 3 results x 50 phases)
+
     def _build_surface(self, result, phase, geometry_source, colouring, part="LV Wall"):
-        """Mesh of one result for the selected phase, with displacement/strain scalars."""
+        """Mesh of one result for the selected phase, with displacement/strain scalars.
+
+        Finished surfaces are remembered (keyed by everything that shapes them), so going back to
+        a phase that was already shown does not mesh it again. The caller gets a copy, because it
+        moves and colours the mesh afterwards."""
+        key = (result, phase, geometry_source, colouring, part,
+               self.sdf_spin.value(), self.iteration_spin.value(), self.relax_spin.value(),
+               self.close_ends_check.isChecked(),
+               self.deformation_scale_spin.value() if geometry_source == "Displacement-deformed ED" else None)
+        hit = self.mesh_cache.get(key)
+        if hit is None:
+            hit = self._build_surface_uncached(result, phase, geometry_source, colouring, part)
+            self.mesh_cache[key] = {**hit, "mesh": hit["mesh"].copy()}
+            while len(self.mesh_cache) > self.MESH_CACHE_LIMIT:
+                self.mesh_cache.popitem(last=False)
+            return hit
+        self.mesh_cache.move_to_end(key)
+        return {**hit, "mesh": hit["mesh"].copy()}
+
+    def _build_surface_uncached(self, result, phase, geometry_source, colouring, part="LV Wall"):
         reference = self._reference(result)
         strain_mode = colouring in STRAIN_KEYS
         geometry_phase = phase if geometry_source == "Actual selected phase" else reference
@@ -2102,16 +2176,57 @@ class ViewerTab(QWidget):
             mesh, self._displacement(result, shown_phase, False, "rv"))
         return forward
 
-    def fit_grid(self):
-        """Draw the axis grid tightly around the surfaces on show (not around the whole scene)."""
+    def _result_bounds(self, result):
+        """Box (xmin, xmax, ymin, ymax, zmin, zmax; patient mm) around the heart of one result in
+        EVERY phase, so the axis grid stays the same while scrolling through the cycle. Found once
+        per result (and cleared when the folders are rescanned)."""
+        if result not in self.bounds_cache:
+            low = np.full(3, np.inf)
+            high = np.full(3, -np.inf)
+            for phase in self.phases_by_result.get(result) or []:
+                try:
+                    data = self._phase(result, phase)
+                except Exception:  # noqa: BLE001 - a phase that cannot be read does not matter here
+                    continue
+                masks = []
+                if data.get("has_lv", True):
+                    masks.append((data["outer"] | data["inner"], data))
+                rv = data.get("rv")
+                if rv is not None:
+                    masks.append((rv["outer"] | rv["inner"], data))
+                for mask, source in masks:
+                    if not mask.any():
+                        continue
+                    for axis, name in enumerate("xyz"):
+                        values = source[name][mask]
+                        low[axis] = min(low[axis], float(values.min()))
+                        high[axis] = max(high[axis], float(values.max()))
+            self.bounds_cache[result] = None if not np.all(np.isfinite(low)) else (low, high)
+        return self.bounds_cache[result]
+
+    def fit_grid(self, results=(), offset=None):
+        """Draw the axis grid around the heart in ALL phases (not only the phase on show), so the
+        grid and the model keep their size while scrolling. B is shifted like its surface."""
         if self.plotter is None or not hasattr(self.plotter, "show_grid"):
             return
         boxes = [actor.GetBounds() for actor in self.surface_actors.values() if hasattr(actor, "GetBounds")]
-        if not boxes:
+        lows = [np.array([b[0], b[2], b[4]]) for b in boxes]
+        highs = [np.array([b[1], b[3], b[5]]) for b in boxes]
+        for result in results:
+            try:
+                box = self._result_bounds(result)
+            except Exception as error:  # noqa: BLE001
+                print("Grid bounds not found:", error)
+                box = None
+            if box is None:
+                continue
+            shift = np.asarray(offset, dtype=float) if (result == "B" and offset is not None) else 0.0
+            lows.append(box[0] + shift)
+            highs.append(box[1] + shift)
+        if not lows:
             return
-        bounds = (min(b[0] for b in boxes), max(b[1] for b in boxes),
-                  min(b[2] for b in boxes), max(b[3] for b in boxes),
-                  min(b[4] for b in boxes), max(b[5] for b in boxes))
+        low, high = np.min(lows, axis=0), np.max(highs, axis=0)
+        bounds = (low[0], high[0], low[1], high[1], low[2], high[2])
         try:
             self.plotter.show_grid(bounds=bounds, xtitle="Patient X (mm)", ytitle="Patient Y (mm)",
                                    ztitle="Patient Z (mm)", n_xlabels=4, n_ylabels=4, n_zlabels=4)
@@ -2212,6 +2327,14 @@ class ViewerTab(QWidget):
             shown = {result: self._phase_of(result, phase) for result in results}
             # a result that holds only the right ventricle has no LV surface (the RV is added below)
             lv_capable = [r for r in results if self._phase(r, shown[r]).get("has_lv", True)]
+            no_wall = []  # results without a wall (cavity-only models, e.g. Rule-Based): no wall surface
+            if "LV Wall" in lv_parts:
+                for r in lv_capable:
+                    geometry = shown[r] if geometry_source == "Actual selected phase" else self._reference(r)
+                    if not self._phase(r, geometry)["myocardium"].any():
+                        no_wall.append(r)
+                if no_wall:
+                    lv_parts = [p for p in lv_parts if p != "LV Wall"]
             lv_results = lv_capable if lv_parts else []
             surfaces = {(result, part): self._build_surface(result, shown[result], geometry_source,
                                                             colouring, part)
@@ -2266,7 +2389,7 @@ class ViewerTab(QWidget):
                                     "colouring are for the LV only)")
 
             self.update_legend(surfaces, results, mode)
-            self.fit_grid()
+            self.fit_grid(results, offset)
 
             if self.first_render:
                 self.plotter.reset_camera()
@@ -2330,6 +2453,10 @@ class ViewerTab(QWidget):
                                                 "different patients)." if different else ".")
                               }.get(mode, ""))
                 lines.append("Phases matched by: " + self.match_combo.currentText())
+            if no_wall:
+                lines.append("No LV wall surface: " + ", ".join(slot_name(self.ctx, r) for r in no_wall)
+                             + " has no myocardium (cavity-only model, e.g. Rule-Based). Showing the "
+                             "cavity; mass, wall thickness and strain are not available.")
             lines.extend(rv_lines)
             if geometry_source == "Displacement-deformed ED":
                 lines.append(f"Deformation scale: {self.deformation_scale_spin.value():.2f}x")

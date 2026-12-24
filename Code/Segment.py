@@ -16,12 +16,16 @@ Models (choose on the tab; each framework is imported only when you press Run):
   - PULSE (github.com/BRAIN-Lab-AI/PULSE, MIT licence): a 2.5D DINOv2 + DPT network trained on
     ACDC, run as a 5-fold ensemble with flip averaging. Needs PyTorch, 'transformers' and the
     downloaded fold weights (folder set on the Setup tab). Same label handling as CineMA.
+  - Rule-Based Segmentation: no network. The left-ventricular blood pool is found with rays to the
+    dark myocardium (see 'EF FROM THE BLOOD-POOL AREA' below). LV cavity only: there is no wall, so
+    mass, wall thickness and strain are not available. Needs bright-blood (bSSFP) cines.
 
 Backend: segment_short_axis(ctl, ...)
 GUI:     SegmentTab (loaded by Main)
 """
 
 import csv
+import json
 import math
 import numpy as np
 import os
@@ -37,8 +41,11 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from scipy.ndimage import binary_erosion, gaussian_filter, map_coordinates
 from scipy.ndimage import label as label_regions
+from scipy.spatial import ConvexHull
 
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -53,6 +60,7 @@ from PyQt5.QtWidgets import (
 from Reorganise import RICH_ROLE, RichComboBox, name_html  # drop-down showing bold dark-red names
 from Main import (
     APP_NAME,
+    Cancelled,
     DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
     check_h5_file,
@@ -155,11 +163,41 @@ def load_short_axis_series(ctl, source_dir, require_sax):
         )
     ctl.log(f"Short-axis series found: {len(series)}")
 
-    for records in series.values():
+    dropped_same, dropped_different, example = 0, 0, None
+    for key, records in list(series.items()):
         records.sort(key=lambda r: (r["trigger"], r["instance"], r["path"].name))
-        if len({r["trigger"] for r in records}) != len(records):
-            ctl.log(f"WARNING: repeated TriggerTime values in {records[0]['description']}")
+        if len({r["trigger"] for r in records}) == len(records):
+            continue
+        # one image per TriggerTime: a repeated time is a duplicate (the same image stored twice,
+        # e.g. a folder copied or re-organised twice) and would double the number of phases
+        kept, last = [], None
+        for record in records:
+            if last is not None and record["trigger"] == last["trigger"]:
+                if _same_pixels(record["path"], last["path"]):
+                    dropped_same += 1
+                else:
+                    dropped_different += 1
+                if example is None:
+                    example = (last["path"], record["path"])
+                continue
+            kept.append(record)
+            last = record
+        series[key] = kept
+    if dropped_same or dropped_different:
+        ctl.log(f"Repeated TriggerTime values: {dropped_same + dropped_different} images ignored, so that "
+                "each slice has one image per phase "
+                f"({dropped_same} had pixel data identical to the image kept"
+                + (f", {dropped_different} DIFFER from it - check the source folder" if dropped_different else "")
+                + f"). Example: kept {example[0]}, ignored {example[1]}")
     return series
+
+
+def _same_pixels(path_a, path_b):
+    """True when two DICOM files hold identical pixel data."""
+    try:
+        return pydicom.dcmread(path_a).PixelData == pydicom.dcmread(path_b).PixelData
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def read_dicom_image(path):
@@ -987,7 +1025,8 @@ def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
 MODEL_FCN = "fcn"
 MODEL_CINEMA = "cinema"
 MODEL_PULSE = "pulse"
-MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA, MODEL_PULSE)
+MODEL_RULES = "rules"
+MODEL_KEYS = (MODEL_FCN, MODEL_CINEMA, MODEL_PULSE, MODEL_RULES)
 
 STRUCTURE_LV, STRUCTURE_RV, STRUCTURE_BOTH = "lv", "rv", "both"
 STRUCTURES = (STRUCTURE_LV, STRUCTURE_RV, STRUCTURE_BOTH)
@@ -995,6 +1034,7 @@ MODEL_LABELS = {
     MODEL_FCN: "FCN",
     MODEL_CINEMA: "CineMA",
     MODEL_PULSE: "PULSE",
+    MODEL_RULES: "Rule-Based",
 }
 
 
@@ -1194,7 +1234,10 @@ class CineMAPredictor:
 
     def __init__(self, torch_module, model, device, dtype):
         self.torch = torch_module
-        self.model = model
+        # one network, or a list of them (all seeds): the class probabilities are averaged
+        self.models = list(model) if isinstance(model, (list, tuple)) else [model]
+        self.model = self.models[0]
+        self.n_models = len(self.models)
         self.device = device
         self.dtype = dtype
 
@@ -1204,7 +1247,14 @@ class CineMAPredictor:
         tensor = tensor.to(device=self.device, dtype=torch.float32)
         with torch.no_grad(), torch.autocast("cuda", dtype=self.dtype,
                                              enabled=torch.cuda.is_available()):
-            logits = self.model({CINEMA_VIEW: tensor})[CINEMA_VIEW]  # (1, 4, x, y, z)
+            if self.n_models == 1:
+                logits = self.model({CINEMA_VIEW: tensor})[CINEMA_VIEW]  # (1, 4, x, y, z)
+            else:  # average the softmax probabilities of the copies, then take the most likely class
+                logits = None
+                for model in self.models:
+                    out = model({CINEMA_VIEW: tensor})[CINEMA_VIEW].float()
+                    probabilities = torch.softmax(out, dim=1)
+                    logits = probabilities if logits is None else logits + probabilities
         return torch.argmax(logits, dim=1)[0].to(torch.uint8).cpu().numpy()
 
 
@@ -1224,7 +1274,9 @@ def quiet_cinema_logs():
 
 
 def load_cinema_predictor(ctl, dataset, seed):
-    """Download (first run only; cached afterwards) and load a fine-tuned CineMA SAX model."""
+    """Download (first run only; cached afterwards) and load fine-tuned CineMA SAX model(s).
+
+    seed is 0, 1 or 2 for one copy, or None for all three (their probabilities are averaged)."""
     try:
         import torch
     except ImportError as exc:
@@ -1240,28 +1292,32 @@ def load_cinema_predictor(ctl, dataset, seed):
 
     quiet_cinema_logs()
     folder = f"finetuned/segmentation/{dataset}_{CINEMA_VIEW}"
-    ctl.log(f"Loading CineMA ({dataset}, seed {seed}) from {CINEMA_REPO} "
-            "- the first run downloads the weights from Hugging Face (internet needed)...")
-    try:
-        model = ConvUNetR.from_finetuned(
-            repo_id=CINEMA_REPO,
-            model_filename=f"{folder}/{dataset}_{CINEMA_VIEW}_{seed}.safetensors",
-            config_filename=f"{folder}/config.yaml",
-        )
-    except Exception as exc:  # noqa: BLE001 - network, cache and version problems all land here
-        raise RuntimeError(
-            f"CineMA weights could not be loaded: {exc}\n"
-            "Check the internet connection (first run), or that the 'cinema' package is a "
-            "recent version.") from exc
-
+    seeds = list(CINEMA_SEEDS) if seed is None else [int(seed)]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float32
     if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
         dtype = torch.bfloat16
-    model.eval()
-    model.to(device)
-    ctl.log(f"CineMA ready on {device} ({str(dtype).replace('torch.', '')}).")
-    return CineMAPredictor(torch, model, device, dtype)
+    models = []
+    for one_seed in seeds:
+        ctl.log(f"Loading CineMA ({dataset}, seed {one_seed}) from {CINEMA_REPO} "
+                "- the first run downloads the weights from Hugging Face (internet needed)...")
+        try:
+            model = ConvUNetR.from_finetuned(
+                repo_id=CINEMA_REPO,
+                model_filename=f"{folder}/{dataset}_{CINEMA_VIEW}_{one_seed}.safetensors",
+                config_filename=f"{folder}/config.yaml",
+            )
+        except Exception as exc:  # noqa: BLE001 - network, cache and version problems all land here
+            raise RuntimeError(
+                f"CineMA weights could not be loaded: {exc}\n"
+                "Check the internet connection (first run), or that the 'cinema' package is a "
+                "recent version.") from exc
+        model.eval()
+        model.to(device)
+        models.append(model)
+    ctl.log(f"CineMA ready on {device} ({str(dtype).replace('torch.', '')}), "
+            f"{len(models)} model copy/copies.")
+    return CineMAPredictor(torch, models if len(models) > 1 else models[0], device, dtype)
 
 
 def slice_order(records):
@@ -1269,6 +1325,554 @@ def slice_order(records):
     return sorted(records, key=lambda r: (r["slice_coordinate"] is None,
                                           r["slice_coordinate"] if r["slice_coordinate"] is not None
                                           else 0.0, r["path"].name))
+
+
+# ============================================================
+# EF FROM THE BLOOD-POOL AREA (images only, no network)
+# ============================================================
+# The heart is found as the place that moves most over the cycle. In every slice and phase the left-
+# ventricular cavity is found with rays from its middle to the dark wall (radial_cavity); slices
+# that clearly show a contracting round cavity anchor the position, the others are measured around
+# a line through the anchors and counted only if they behave like a left ventricle. ED is the largest
+# summed area, ES the smallest in the usual end-systole window, and
+# EF = (area at ED - area at ES) / area at ED.
+
+EF_ROI_RADIUS_MM = 50.0  # the blood pool is searched this far around the heart
+EF_MOTION_SMOOTH_MM = 11.0  # smoothing of the motion map
+EF_SEED_AGREE_MM = 25.0  # a slice whose heart position is further than this from the others' median uses the median
+EF_ES_FRACTIONS = (0.20, 0.55)  # usual end systole, as a fraction of the cycle after ED
+EF_RAYS = 72  # directions in which the wall around the cavity is looked for
+EF_RAY_STEP_MM = 0.5
+EF_RAY_MAX_MM = 40.0  # no left-ventricular cavity is larger than this (radius)
+EF_WALL_RUN_MM = 2.0  # a wall is dark for at least this length along the ray
+EF_CENTRE_REACH_MM = 10.0  # a centre that falls on dark tissue moves to the nearest blood within this distance
+EF_LOCAL_WALL_LEVEL = 0.35  # the wall is where the brightness falls below this share of the way from the darkest tissue to the local blood
+EF_BEYOND_ED_MAX = 1.1  # ... and none may be larger than the cavity at ED by more than this
+EF_GROWTH_MAX = 1.5  # moving away from ED, a cavity that grows by more than this between phases has leaked
+EF_SHRINK_MARGIN = 0.4  # a slice that is not an anchor may be at most this much bigger (relative to its ED area) than the anchoring slices at the same phase
+EF_SEARCH_STEP_MM = 10.0  # a slice whose start finds no cavity is searched on a grid of this spacing ...
+EF_SEARCH_REACH = 2  # ... this many steps to each side
+EF_OPEN_MAX = 0.35  # a slice is left out when no wall is found in more than this share of the directions
+EF_RELIABLE_OPEN = 0.10  # a slice that anchors the heart position has (almost) a closed wall ring
+EF_RELIABLE_SPREAD = 0.35  # ... and a roughly round cavity (spread of the radii / mean radius)
+EF_RELIABLE_CHANGE = 0.30  # ... whose area changes by at least this much over the cycle
+EF_NEIGHBOUR_MAX = 1.25  # a slice may not hold more blood than this times the nearest anchoring slice
+EF_CONTRACT_MAX = 0.90  # at ES a counted slice has at most this share of its ED area
+EF_MIN_CHANGE = 0.15  # the blood-pool area must change by at least this much over the cycle
+
+
+def otsu_threshold(values, bins=128):
+    """Brightness that best separates dark from bright pixels (Otsu's method)."""
+    values = np.asarray(values, dtype=np.float64).ravel()
+    low, high = float(values.min()), float(values.max())
+    if high - low < 1e-9:
+        return high
+    counts, edges = np.histogram(values, bins=bins, range=(low, high))
+    counts = counts.astype(np.float64)
+    centres = 0.5 * (edges[:-1] + edges[1:])
+    weight_low = np.cumsum(counts)
+    weight_high = counts.sum() - weight_low
+    sum_low = np.cumsum(counts * centres)
+    mean_low = sum_low / np.maximum(weight_low, 1e-12)
+    mean_high = (sum_low[-1] - sum_low) / np.maximum(weight_high, 1e-12)
+    between = weight_low * weight_high * (mean_low - mean_high) ** 2
+    return float(centres[int(np.argmax(between))])
+
+
+def _line_through(index, found, row_mm, col_mm, n_slices):
+    """Heart position of every slice from a straight line through the positions `found` (rows,
+    cols) of the slices numbered `index`. A found position more than EF_SEED_AGREE_MM from the
+    line is ignored (the line is fitted again without it). Fewer than 3 points: their median."""
+    index = np.asarray(index, dtype=np.float64)
+    found = np.asarray(found, dtype=np.float64)
+    which = index.astype(int)
+    if len(index) < 3:
+        return np.tile(np.median(found, axis=0), (n_slices, 1))
+    inliers = np.ones(len(index), dtype=bool)
+    for _ in range(4):
+        coefficients = [np.polyfit(index[inliers], found[inliers, k], 1) for k in (0, 1)]
+        fitted = np.stack([np.polyval(c, index) for c in coefficients], axis=1)
+        error = np.hypot((found[:, 0] - fitted[:, 0]) * row_mm[which], (found[:, 1] - fitted[:, 1]) * col_mm[which])
+        updated = error <= EF_SEED_AGREE_MM
+        if updated.sum() < 3 or (updated == inliers).all():
+            break
+        inliers = updated
+    everywhere = np.arange(n_slices, dtype=np.float64)
+    return np.stack([np.polyval(c, everywhere) for c in coefficients], axis=1)
+
+
+def locate_heart(images, pixel_sizes):
+    """(row, col) of the beating heart in every slice (a rough position).
+
+    The heart is the place that changes most over the cardiac cycle (fat, chest wall and
+    background hardly change). Per slice: the standard deviation of every pixel over the phases,
+    smoothed over about 11 mm; the position of its maximum. The slices of a short-axis stack are
+    parallel but usually tilted against the image, so the heart drifts from slice to slice: a
+    straight line through the positions is fitted, and a slice whose position is more than 25 mm
+    from that line (another moving structure) takes the line's position instead."""
+    images = np.asarray(images, dtype=np.float32)
+    n_phases, n_slices, rows, cols = images.shape
+    found = []
+    for index in range(n_slices):
+        row_mm, col_mm = pixel_sizes[index]
+        motion = gaussian_filter(images[:, index].std(axis=0),
+                                 sigma=(EF_MOTION_SMOOTH_MM / row_mm, EF_MOTION_SMOOTH_MM / col_mm))
+        inside = np.zeros(motion.shape, dtype=bool)  # the image border is not searched
+        inside[int(rows * 0.1):max(int(rows * 0.9), int(rows * 0.1) + 1),
+               int(cols * 0.1):max(int(cols * 0.9), int(cols * 0.1) + 1)] = True
+        found.append(np.unravel_index(int(np.argmax(np.where(inside, motion, 0.0))), motion.shape))
+    found = np.asarray(found, dtype=np.float64)
+    row_mm = np.array([p[0] for p in pixel_sizes], dtype=np.float64)
+    col_mm = np.array([p[1] for p in pixel_sizes], dtype=np.float64)
+    line = _line_through(np.arange(n_slices), found, row_mm, col_mm, n_slices)
+    seeds = []
+    for index in range(n_slices):
+        error = math.hypot((found[index, 0] - line[index, 0]) * row_mm[index],
+                           (found[index, 1] - line[index, 1]) * col_mm[index])
+        seeds.append(tuple(found[index]) if n_slices >= 3 and error <= EF_SEED_AGREE_MM else
+                     tuple(line[index]) if n_slices >= 3 else tuple(line[index]))
+    return seeds
+
+
+def _disc_threshold(frames, centre, radius_mm, row_mm, col_mm):
+    """One brightness threshold (Otsu) for a slice: from all phases together inside the disc, so the
+    cut-off between blood and wall does not wobble from frame to frame."""
+    _, rows, cols = frames.shape
+    grid_rows, grid_cols = np.mgrid[:rows, :cols]
+    disc = np.hypot((grid_rows - centre[0]) * row_mm, (grid_cols - centre[1]) * col_mm) <= radius_mm
+    return otsu_threshold(frames[:, disc])
+
+
+_RAY_ANGLES = np.linspace(0, 2 * np.pi, EF_RAYS, endpoint=False)
+
+
+def _cast_rays(frame, centre, row_mm, col_mm, threshold):
+    """Radius at which each ray from `centre` meets the wall (a dark stretch), and which rays never do."""
+    radii = np.arange(EF_RAY_STEP_MM, EF_RAY_MAX_MM + EF_RAY_STEP_MM / 2, EF_RAY_STEP_MM)
+    rows = centre[0] + radii[None, :] * np.sin(_RAY_ANGLES)[:, None] / row_mm
+    cols = centre[1] + radii[None, :] * np.cos(_RAY_ANGLES)[:, None] / col_mm
+    values = map_coordinates(frame, [rows, cols], order=1, mode="constant", cval=0.0)
+    dark = (values < threshold).astype(np.int32)
+    run = max(int(math.ceil(EF_WALL_RUN_MM / EF_RAY_STEP_MM)), 1)
+    total = np.concatenate([np.zeros((EF_RAYS, 1), dtype=np.int32), np.cumsum(dark, axis=1)], axis=1)
+    wall = (total[:, run:] - total[:, :-run]) == run
+    found = wall.any(axis=1)
+    return np.where(found, radii[np.argmax(wall, axis=1)], EF_RAY_MAX_MM), ~found
+
+
+def radial_cavity(frame, centre, row_mm, col_mm, threshold):
+    """The blood cavity around `centre` in one (smoothed) image, found with rays.
+
+    From the centre, rays go out in EF_RAYS directions until each meets the wall (the dark
+    myocardium). The cavity is the convex hull of the end points: papillary muscles and
+    trabeculae inside the cavity are counted as blood (a ray that stops on them is bridged by its
+    neighbours), the right ventricle behind the septum and the fat outside the wall are not
+    reached. Rays that never meet a wall (the cavity opens into the atrium or the aorta) get the
+    typical radius of the other rays, and no ray may be longer than 1.6 times that, so a gap in
+    the septum does not let the cavity run into the right ventricle.
+    A centre on dark tissue moves to the nearest blood within 10 mm, none: no cavity (area 0).
+    The wall level is the lower of the slice's threshold and a level set from this image itself
+    (EF_LOCAL_WALL_LEVEL of the way from the darkest tissue near the heart to the blood brightness at
+    the centre): at end systole the small cavity is darker than at end diastole (partial volume with
+    trabeculae and papillary muscles), and a threshold made for the bright ED cavity cuts it too small.
+    Returns a dict: area_mm2, open_fraction (share of rays without a wall), centre (row, col),
+    polygon (hull corners as rows, cols), spread (std / mean of the radii)."""
+    rows, cols = frame.shape
+    centre = (float(centre[0]), float(centre[1]))
+    nothing = {"area_mm2": 0.0, "open_fraction": 0.0, "centre": centre,
+               "polygon": np.zeros((0, 2)), "spread": 0.0}
+    if not (0 <= centre[0] <= rows - 1 and 0 <= centre[1] <= cols - 1):
+        return nothing
+    if map_coordinates(frame, [[centre[0]], [centre[1]]], order=1)[0] < threshold:
+        reach_rows, reach_cols = int(math.ceil(EF_CENTRE_REACH_MM / row_mm)), int(math.ceil(EF_CENTRE_REACH_MM / col_mm))
+        top, left = max(int(round(centre[0])) - reach_rows, 0), max(int(round(centre[1])) - reach_cols, 0)
+        window = frame[top:int(round(centre[0])) + reach_rows + 1, left:int(round(centre[1])) + reach_cols + 1]
+        grid_rows, grid_cols = np.mgrid[top:top + window.shape[0], left:left + window.shape[1]]
+        distance = np.hypot((grid_rows - centre[0]) * row_mm, (grid_cols - centre[1]) * col_mm)
+        blood = (window >= threshold) & (distance <= EF_CENTRE_REACH_MM)
+        if not blood.any():
+            return nothing
+        nearest = int(np.argmin(np.where(blood, distance, np.inf)))
+        centre = (float(grid_rows.ravel()[nearest]), float(grid_cols.ravel()[nearest]))
+    grid_rows, grid_cols = np.mgrid[:rows, :cols]
+    near = np.hypot((grid_rows - centre[0]) * row_mm, (grid_cols - centre[1]) * col_mm)
+    blood = float(np.percentile(frame[near <= 5.0], 90))
+    dark = float(np.percentile(frame[near <= 40.0], 5))
+    threshold = min(threshold, dark + EF_LOCAL_WALL_LEVEL * (blood - dark))
+    for attempt in range(4):  # every pass starts from the middle of the cavity found by the one before
+        radius, is_open = _cast_rays(frame, centre, row_mm, col_mm, threshold)
+        if is_open.all():
+            return {**nothing, "centre": centre, "open_fraction": 1.0}
+        typical = float(np.median(radius[~is_open]))
+        radius = np.where(is_open, typical, np.minimum(radius, 1.6 * typical))
+        points = np.stack([centre[0] + radius * np.sin(_RAY_ANGLES) / row_mm,
+                           centre[1] + radius * np.cos(_RAY_ANGLES) / col_mm], axis=1)
+        try:
+            hull = ConvexHull(points * np.array([row_mm, col_mm]))
+        except Exception:  # noqa: BLE001 - all points on a line: no cavity
+            return {**nothing, "centre": centre, "open_fraction": float(is_open.mean())}
+        polygon = points[hull.vertices]
+        middle = (float(polygon[:, 0].mean()), float(polygon[:, 1].mean()))
+        if not (0 <= middle[0] <= rows - 1 and 0 <= middle[1] <= cols - 1):
+            break
+        moved = math.hypot((middle[0] - centre[0]) * row_mm, (middle[1] - centre[1]) * col_mm)
+        centre = middle
+        if moved < 1.0:  # settled: the next pass would give the same outline
+            break
+    return {"area_mm2": float(hull.volume), "open_fraction": float(is_open.mean()), "centre": centre,
+            "polygon": polygon, "spread": float(radius.std() / max(radius.mean(), 1e-6))}
+
+
+def track_cavity(frames, centre, row_mm, col_mm, threshold, start_phase=None):
+    """radial_cavity for every phase of one slice, following the cavity through the cycle.
+
+    frames: (phases, rows, cols), smoothed. A first look from `centre` in every phase finds the
+    phase with the largest cavity (end diastole). From there the cycle is followed in both
+    directions, every phase starting from the cavity centre of the phase before it: the cavity
+    shrinks toward its own middle, so the start is always inside it. (Starting every phase from the
+    same point loses the small end-systolic cavity when that point has moved onto the wall.)
+    A phase in which the cavity is lost counts as 0 and is skipped: the wall is open in more than
+    EF_OPEN_MAX of the directions, the area grows by more than EF_GROWTH_MAX against the phase
+    before, or it ends up larger than the ED cavity by more than EF_BEYOND_ED_MAX. This is what happens on a basal slice in systole, where the heart's own motion carries
+    the valve plane through the slice and the outline would run into the atrium: the LV cavity has
+    really left the slice, and the area there is 0, not the atrium's.
+    start_phase: the phase to start from (end diastole, known from the anchoring slices); None: the
+    phase with the largest cavity. On a slice that gets atrium or vessel into view in systole the
+    largest area is a leak, so such slices must start from the known ED.
+    Returns the results in phase order."""
+    n_phases = frames.shape[0]
+    first = [radial_cavity(frames[p], centre, row_mm, col_mm, threshold) for p in range(n_phases)]
+    start = int(np.argmax([r["area_mm2"] for r in first])) if start_phase is None else int(start_phase)
+    if first[start]["area_mm2"] <= 0:
+        return first
+    results = list(first)
+    forward = [(start + k) % n_phases for k in range(1, n_phases // 2 + 1)]
+    backward = [(start - k) % n_phases for k in range(1, (n_phases - 1) // 2 + 1)]
+    for order in (forward, backward):
+        last_centre, last_area = first[start]["centre"], first[start]["area_mm2"]
+        for phase in order:
+            found = radial_cavity(frames[phase], last_centre, row_mm, col_mm, threshold)
+            lost = (found["area_mm2"] <= 0 or found["open_fraction"] > EF_OPEN_MAX
+                    or (last_area > 0 and found["area_mm2"] > EF_GROWTH_MAX * last_area)
+                    or found["area_mm2"] > EF_BEYOND_ED_MAX * first[start]["area_mm2"])
+            if lost:
+                results[phase] = {**found, "area_mm2": 0.0, "polygon": np.zeros((0, 2))}
+            else:
+                results[phase] = found
+                last_centre, last_area = found["centre"], found["area_mm2"]
+    return results
+
+
+def blood_pool_areas(images, pixel_sizes):
+    """(areas, centres, leaks, info): blood-pool area (mm^2) per phase and slice, from rays.
+
+    images: (phases, slices, rows, cols); pixel_sizes: (row, col) spacing in mm of each slice.
+    1. Every slice is measured with radial_cavity around the motion peak (locate_heart).
+    2. (The cavity is followed through the cycle: track_cavity.) Anchoring slices are those that show a left ventricle: a closed wall ring, a round cavity
+       that contracts, and an area curve that follows the other anchoring slices. A line through
+       their cavity centres gives the centre of the other slices (the stack is tilted), which are
+       measured again around it.
+    3. The anchoring slices give the first blood-pool curve and with it ED and ES. Every other
+       slice is counted only if its wall is closed in at least 65 % of the directions, it contracts
+       between ED and ES and it does not hold more blood than the nearest anchoring slice (+25 %).
+       Otherwise it is left out (leaks[slice] is True) and info['reasons'][slice] says why.
+    centres: cavity centre (row, col) of every slice at its largest area.
+    info: reasons, open (phases x slices), polygons[slice][phase], reliable (anchoring slices)."""
+    images = np.asarray(images, dtype=np.float32)
+    n_phases, n_slices = images.shape[:2]
+    smooth = gaussian_filter(images, sigma=(0, 0, 1, 1))
+    rough = locate_heart(images, pixel_sizes)
+    row_mm = np.array([p[0] for p in pixel_sizes], dtype=np.float64)
+    col_mm = np.array([p[1] for p in pixel_sizes], dtype=np.float64)
+    thresholds = [_disc_threshold(smooth[:, i], rough[i], EF_ROI_RADIUS_MM, row_mm[i], col_mm[i])
+                  for i in range(n_slices)]
+
+    def measure(index, centre, start_phase=None):
+        return track_cavity(smooth[:, index], centre, row_mm[index], col_mm[index], thresholds[index], start_phase)
+
+    results = [measure(i, rough[i]) for i in range(n_slices)]
+
+    def curve(index):
+        return np.array([r["area_mm2"] for r in results[index]])
+
+    # ---- anchoring slices
+    candidates = []
+    for index in range(n_slices):
+        area = curve(index)
+        peak = int(np.argmax(area))
+        top = float(area[peak])
+        if top <= 0:
+            continue
+        change = (top - float(area.min())) / top
+        cavity = results[index][peak]
+        radius_mm = math.sqrt(top / math.pi)
+        if (cavity["open_fraction"] <= EF_RELIABLE_OPEN and cavity["spread"] <= EF_RELIABLE_SPREAD
+                and change >= EF_RELIABLE_CHANGE and 8.0 <= radius_mm <= 35.0):
+            candidates.append(index)
+    reliable = list(candidates)
+    if len(candidates) >= 2:
+        shapes = np.array([curve(i) / curve(i).max() for i in candidates])
+        reference = np.median(shapes, axis=0)
+        reliable = []
+        for index, shape in zip(candidates, shapes):
+            if shape.std() > 0 and reference.std() > 0 and float(np.corrcoef(shape, reference)[0, 1]) >= 0.8:
+                reliable.append(index)
+    reasons = [""] * n_slices
+    info = {"reasons": reasons, "reliable": np.zeros(n_slices, dtype=bool), "open": None, "polygons": None}
+    if not reliable:
+        reasons[:] = ["no round, contracting cavity (left ventricle) found in any slice"] * n_slices
+        _fill_info(info, results, n_phases, n_slices)
+        centres = [tuple(results[i][int(np.argmax(curve(i)))]["centre"]) for i in range(n_slices)]
+        return np.stack([curve(i) for i in range(n_slices)], axis=1), centres, np.ones(n_slices, dtype=bool), info
+    info["reliable"][reliable] = True
+
+    # ---- ED and ES from the anchoring slices (the phases at which the others are looked at)
+    areas = np.stack([curve(i) for i in range(n_slices)], axis=1)
+    signal = areas[:, reliable].sum(axis=1)
+    try:
+        choice = choose_ed_es(signal)
+        ed, es = choice["ed"], choice["es"]
+    except ValueError:
+        ed, es = int(np.argmax(signal)), int(np.argmin(signal))
+
+    # ---- the other slices, from the anchors outwards. A slice starts from the cavity centre of the
+    # nearest slice already found (the left ventricle moves smoothly from slice to slice), or the
+    # line through the anchors; if neither gives an LV-like cavity at ED, a grid around the
+    # neighbour's centre is searched.
+    anchors = np.array([results[i][int(np.argmax(curve(i)))]["centre"] for i in reliable])
+    line = _line_through(reliable, anchors, row_mm, col_mm, n_slices)
+    found_centre = {i: tuple(results[i][int(np.argmax(curve(i)))]["centre"]) for i in reliable}
+
+    def good_start(index, centre, neighbour_area):
+        r = radial_cavity(smooth[ed, index], centre, row_mm[index], col_mm[index], thresholds[index])
+        return (r["area_mm2"] > 0 and r["open_fraction"] <= EF_RELIABLE_OPEN and r["spread"] <= EF_RELIABLE_SPREAD
+                and 0.4 * neighbour_area <= r["area_mm2"] <= EF_NEIGHBOUR_MAX * neighbour_area)
+
+    no_start = []
+    others = sorted((i for i in range(n_slices) if i not in reliable),
+                    key=lambda i: min(abs(i - j) for j in reliable))
+    for index in others:
+        neighbour = min(found_centre, key=lambda j: (abs(j - index), j))
+        neighbour_area = areas[ed, neighbour]
+        around = found_centre[neighbour]
+        candidates = [around, tuple(line[index])]
+        start = next((c for c in candidates if good_start(index, c, neighbour_area)), None)
+        if start is None and neighbour_area > 0:
+            offsets = np.arange(-EF_SEARCH_REACH, EF_SEARCH_REACH + 1) * EF_SEARCH_STEP_MM
+            grid = [(around[0] + dr / row_mm[index], around[1] + dc / col_mm[index])
+                    for dr in offsets for dc in offsets]
+            grid.sort(key=lambda c: math.hypot((c[0] - around[0]) * row_mm[index], (c[1] - around[1]) * col_mm[index]))
+            start = next((c for c in grid if good_start(index, c, neighbour_area)), None)
+        used_start = start if start is not None else tuple(line[index])
+        results[index] = measure(index, used_start, ed)
+        # In systole every slice that holds the left ventricle is smaller than at ED, by about as much as
+        # the anchoring slices. A tracked region that is still nearly as large is not the LV any more
+        # (the base has moved through the slice and the outline sits on the atrium): the cavity has
+        # left this slice, so the phase counts as 0 (as for a leak), and the slice stays counted.
+        # Only for a slice that does follow the anchoring slices' contraction for some phases: a cavity that never
+        # shrinks is no left ventricle (and is left out below, "does not contract").
+        ed_area = results[index][ed]["area_mm2"]
+        if ed_area > 0 and signal[ed] > 0:
+            relative = signal / signal[ed]
+            ratio = np.array([r["area_mm2"] for r in results[index]]) / ed_area
+            follows = any(phase != ed and relative[phase] <= 0.75 and 0 < ratio[phase] <= relative[phase] + 0.15
+                          for phase in range(n_phases))
+            if follows:
+                for phase in range(n_phases):
+                    if phase != ed and ratio[phase] > min(1.15, relative[phase] + EF_SHRINK_MARGIN):
+                        results[index][phase] = {**results[index][phase], "area_mm2": 0.0, "polygon": np.zeros((0, 2))}
+        areas[:, index] = curve(index)
+        if start is None:
+            no_start.append(index)
+        if start is not None and areas[ed, index] > 0:
+            found_centre[index] = tuple(results[index][int(np.argmax(areas[:, index]))]["centre"])
+
+    # ---- judge the others at ED and ES
+    for index in range(n_slices):
+        if index in reliable:
+            continue
+        measured = [r["open_fraction"] for r in results[index] if r["area_mm2"] > 0]
+        open_share = float(np.median(measured)) if measured else 0.0
+        nearest = min(reliable, key=lambda j: abs(j - index))
+        if index in no_start:
+            reasons[index] = "no cavity with a closed wall ring (left ventricle) found near the neighbouring slice"
+        elif open_share > EF_OPEN_MAX:
+            reasons[index] = f"wall open in {open_share * 100:.0f} % of the directions (atrium or aorta?)"
+        elif max(areas[ed, index], areas[es, index]) < 50.0:
+            reasons[index] = "no blood pool at the heart position"
+        elif areas[es, index] > EF_CONTRACT_MAX * areas[ed, index]:
+            reasons[index] = "does not contract between ED and ES (not the left ventricle)"
+        elif areas[ed, index] > EF_NEIGHBOUR_MAX * areas[ed, nearest]:
+            reasons[index] = "holds much more blood than the nearest well-measured slice (atrium or right ventricle?)"
+    _fill_info(info, results, n_phases, n_slices)
+    centres = [tuple(results[i][int(np.argmax(areas[:, i]))]["centre"]) for i in range(n_slices)]
+    return areas, centres, np.array([bool(r) for r in reasons]), info
+
+
+def _fill_info(info, results, n_phases, n_slices):
+    info["open"] = np.array([[results[i][p]["open_fraction"] for i in range(n_slices)] for p in range(n_phases)])
+    info["polygons"] = [[results[i][p]["polygon"] for p in range(n_phases)] for i in range(n_slices)]
+
+
+def blood_pool_signal(images, pixel_sizes):
+    """(signal, centres): the blood-pool area (mm^2) of every phase, added over the slices that
+    are counted (all slices if none is), and the cavity centre of each slice."""
+    areas, centres, leaks, _ = blood_pool_areas(images, pixel_sizes)
+    use = ~leaks if (~leaks).any() else np.ones_like(leaks)
+    return areas[:, use].sum(axis=1), centres
+
+
+def smooth_signal(signal):
+    """3-point moving average (the ends are repeated)."""
+    signal = np.asarray(signal, dtype=np.float64)
+    if len(signal) < 3:
+        return signal
+    padded = np.concatenate([[signal[0]], signal, [signal[-1]]])
+    return (padded[:-2] + padded[1:-1] + padded[2:]) / 3.0
+
+
+def choose_ed_es(signal, trigger_times_ms=None):
+    """ED and ES positions (0-based, in the order of the phases) from the blood-pool signal.
+
+    ED: the frame of the largest blood-pool area (the largest cavity, as the datasets define ED).
+    With trigger times a note is added when that frame is far from the R-wave (the start and end
+    of the cycle). ES: the smallest area among the frames that lie 20-55 % of a cycle after ED."""
+    raw = np.asarray(signal, dtype=np.float64)
+    smooth = smooth_signal(raw)
+    n = len(smooth)
+    if n < 4:
+        raise ValueError(f"only {n} phases; at least 4 are needed to find ED and ES")
+
+    def refined(index, pick):
+        """The smoothing can shift an extreme by a frame: take the raw extreme next to it."""
+        near = [k for k in (index - 1, index, index + 1) if 0 <= k < n]
+        return int(pick(near, key=lambda k: raw[k]))
+
+    ed = refined(int(np.argmax(smooth)), max)
+    ed_note = ""
+    if trigger_times_ms is not None and len(trigger_times_ms) == n:
+        times = np.asarray(trigger_times_ms, dtype=np.float64)
+        step = float(np.median(np.diff(np.sort(times))))
+        cycle = step * n if step > 0 else float(n)
+        elapsed = ((times - times[ed]) % cycle) / cycle
+        position = ((times[ed] - times.min()) % cycle) / cycle
+        if 0.1 < position < 0.9:
+            ed_note = (f"the largest blood-pool area is {position * 100:.0f} % into the cycle, "
+                       "not near the R-wave; check the ED frame")
+    else:
+        elapsed = ((np.arange(n) - ed) % n) / n
+    allowed = [k for k in range(n) if k != ed and EF_ES_FRACTIONS[0] <= elapsed[k] <= EF_ES_FRACTIONS[1]]
+    overall = refined(int(np.argmin(smooth)), min)
+    es = refined(min(allowed, key=lambda k: smooth[k]), min) if allowed else overall
+    if allowed and es not in allowed:  # the raw neighbour fell outside the window
+        es = min(allowed, key=lambda k: smooth[k])
+    if es == ed:
+        es = (ed + max(n // 3, 1)) % n
+    note = ""
+    if es != overall:
+        note = (f"the smallest blood-pool area is at position {overall}, outside the usual "
+                f"end-systole window; position {es} was used")
+    top, bottom = float(smooth.max()), float(smooth.min())
+    change = 0.0 if top <= 0 else (top - bottom) / top
+    return {"ed": int(ed), "es": int(es), "ed_method": "largest blood-pool area", "ed_note": ed_note,
+            "es_note": note, "change": change, "smoothed": [float(v) for v in smooth]}
+
+
+def analyse_blood_pool(ctl, phase_groups):
+    """The image-only analysis: blood-pool curve over all slices, ED and ES, and the EF from the
+    areas, EF = (area at ED - area at ES) / area at ED. Slices whose patch leaks into another
+    chamber or vessel are left out. Raises ValueError when the method failed (flat curve)."""
+    phases = sorted(phase_groups)
+    ctl.log("\nRule-Based segmentation: choosing ED and ES from the images (all slices)...")
+    if len(phases) < 4:
+        raise ValueError(f"only {len(phases)} phases")
+    ordered_first = slice_order(phase_groups[phases[0]])
+    count = len(ordered_first)
+    pixel_sizes = [(float(r["pixel_spacing"][0]), float(r["pixel_spacing"][1])) for r in ordered_first]
+    images = []
+    for phase in phases:
+        ctl.check()
+        ordered = slice_order(phase_groups[phase])
+        if len(ordered) != count:
+            raise ValueError(f"phase {phase} has {len(ordered)} slices, the first has {count}")
+        images.append([read_dicom_image(r["path"])[..., 0] for r in ordered])
+    if len({a.shape for phase_images in images for a in phase_images}) != 1:
+        raise ValueError("the images have different dimensions")
+    triggers = [float(np.mean([r["trigger"] for r in phase_groups[phase]])) for phase in phases]
+    return analyse_blood_pool_images(ctl, np.asarray(images, dtype=np.float32), pixel_sizes, triggers, phases)
+
+
+def analyse_blood_pool_images(ctl, images, pixel_sizes, triggers, phases):
+    """analyse_blood_pool for images already in memory: images (phases, slices, rows, cols),
+    pixel_sizes (row, col) mm per slice, triggers (ms) and phases (numbers) per phase."""
+    count = images.shape[1]
+    areas, seeds, leaks, info = blood_pool_areas(images, pixel_sizes)
+    if leaks.all():
+        raise ValueError(info["reasons"][0] or "no slice shows a round, contracting left-ventricular cavity")
+    use = ~leaks
+    signal = areas[:, use].sum(axis=1)
+    choice = choose_ed_es(signal, triggers)
+    if choice["change"] < EF_MIN_CHANGE:
+        raise ValueError(
+            f"the blood-pool area changes by only {choice['change'] * 100:.0f} % over the cycle "
+            f"(at least {EF_MIN_CHANGE * 100:.0f} % expected), so ED and ES cannot be found from "
+            "the images.")
+    ed_phase, es_phase = phases[choice["ed"]], phases[choice["es"]]
+    ed_area, es_area = float(signal[choice["ed"]]), float(signal[choice["es"]])
+    ef_area = 100.0 * (ed_area - es_area) / ed_area
+    ctl.log(f"ED phase {ed_phase:02d}: {choice['ed_method']}."
+            + (f" NOTE: {choice['ed_note']}." if choice["ed_note"] else ""))
+    ctl.log(f"ES phase {es_phase:02d}: smallest blood-pool area in the usual end-systole window."
+            + (f" NOTE: {choice['es_note']}." if choice["es_note"] else "")
+            + f" The area changes by {choice['change'] * 100:.0f} % over the cycle.")
+    for index in np.nonzero(leaks)[0]:
+        ctl.log(f"NOTE: slice {index + 1} (counted in stack order) left out: {info['reasons'][index]}.")
+    return {"phases": [int(p) for p in phases], "choice": choice, "signal": signal, "seeds": seeds,
+            "leaks": leaks, "n_slices": count, "n_used": int(use.sum()), "ef_area": ef_area,
+            "ed_phase": int(ed_phase), "es_phase": int(es_phase), 
+            "images": images, "pixel_sizes": pixel_sizes,
+            "areas": areas, "info": info}
+
+
+def polygon_mask(polygon, rows, cols):
+    """Boolean (rows, cols) mask of a convex polygon (corners as (row, col), in order)."""
+    mask = np.zeros((rows, cols), dtype=bool)
+    polygon = np.asarray(polygon, dtype=np.float64)
+    if len(polygon) < 3:
+        return mask
+    top, bottom = max(int(np.floor(polygon[:, 0].min())), 0), min(int(np.ceil(polygon[:, 0].max())) + 1, rows)
+    left, right = max(int(np.floor(polygon[:, 1].min())), 0), min(int(np.ceil(polygon[:, 1].max())) + 1, cols)
+    if bottom <= top or right <= left:
+        return mask
+    grid_rows, grid_cols = np.mgrid[top:bottom, left:right]
+    centre = polygon.mean(axis=0)
+    inside = np.ones(grid_rows.shape, dtype=bool)
+    for start, end in zip(polygon, np.roll(polygon, -1, axis=0)):
+        edge = (end[1] - start[1], end[0] - start[0])
+        side = np.sign(edge[0] * (centre[0] - start[0]) - edge[1] * (centre[1] - start[1])) or 1.0
+        cross = edge[0] * (grid_rows - start[0]) - edge[1] * (grid_cols - start[1])
+        inside &= cross * side >= -1e-9
+    mask[top:bottom, left:right] = inside
+    return mask
+
+
+def predict_rule_masks(ctl, phase_groups, analysis):
+    """Fill record['outer_mask'], ['inner_mask'] and ['labels'] for every phase from the ray-based cavity.
+
+    The cavity of every counted slice and phase (outline from analyse_blood_pool) becomes the inner
+    mask. There is no wall: outer = inner, and the labels are 2 (cavity) only. Slices left out by
+    the method, and phases in which the cavity has left a slice, stay empty."""
+    phases, leaks = analysis["phases"], analysis["leaks"]
+    polygons = analysis["info"]["polygons"]
+    rows, cols = analysis["images"].shape[2:]
+    for index, phase in enumerate(phases):
+        ordered = slice_order(phase_groups[phase])
+        for k, record in enumerate(ordered):
+            mask = np.zeros((rows, cols), dtype=bool) if leaks[k] else polygon_mask(polygons[k][index], rows, cols)
+            record["inner_mask"] = mask.astype(np.uint8)
+            record["outer_mask"] = mask.astype(np.uint8)
+            record["labels"] = (2 * mask).astype(np.uint8)
+        ctl.progress(index + 1, len(phases))
 
 
 def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slices, keep_largest,
@@ -1320,6 +1924,8 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
         raise ValueError(f"Unknown model: {model!r}")
     if structure not in STRUCTURES:
         raise ValueError(f"Unknown structure: {structure!r}")
+    if model == MODEL_RULES and structure != STRUCTURE_LV:
+        raise ValueError("Rule-Based Segmentation gives the left-ventricular cavity only; choose 'Left ventricle (LV)'.")
     do_lv = structure in (STRUCTURE_LV, STRUCTURE_BOTH)
     do_rv = structure in (STRUCTURE_RV, STRUCTURE_BOTH)
 
@@ -1339,6 +1945,8 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                 "Install it (pip install tensorflow) to run the FCN."
             ) from exc
         model_name = MODEL_LABELS[model]
+    elif model == MODEL_RULES:
+        model_name = "Rule-Based Segmentation (blood-pool rays, LV cavity only)"
     elif model == MODEL_PULSE:
         if not str(pulse_weights).strip():
             raise ValueError("PULSE weights folder is not set (Setup tab).")
@@ -1349,11 +1957,14 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
         if not pulse_flips:
             model_name += ", no flip averaging"
     else:
-        if cinema_dataset not in dict(CINEMA_DATASETS) or int(cinema_seed) not in CINEMA_SEEDS:
+        if cinema_dataset not in dict(CINEMA_DATASETS) or (
+                cinema_seed is not None and int(cinema_seed) not in CINEMA_SEEDS):
             raise ValueError(f"Unknown CineMA model: {cinema_dataset!r}, seed {cinema_seed!r}")
         select_gpu(ctl, gpu, "torch")
-        predictor = load_cinema_predictor(ctl, cinema_dataset, int(cinema_seed))
-        model_name = f"CineMA SAX ({dict(CINEMA_DATASETS)[cinema_dataset]}, seed {int(cinema_seed)})"
+        seed = None if cinema_seed is None else int(cinema_seed)
+        predictor = load_cinema_predictor(ctl, cinema_dataset, seed)
+        model_name = (f"CineMA SAX ({dict(CINEMA_DATASETS)[cinema_dataset]}, "
+                      + ("all seeds averaged" if seed is None else f"seed {seed}") + ")")
 
     series = load_short_axis_series(ctl, source_dir, require_sax)
     all_records = [r for records in series.values() for r in records]
@@ -1375,6 +1986,16 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
         if do_rv:
             predict_fcn_masks(ctl, all_records, fcn_model, rv_outer_weights, rv_inner_weights,
                               crop_size, batch_size, prefix="rv_")
+    elif model == MODEL_RULES:
+        try:
+            analysis = analyse_blood_pool(ctl, phase_groups)
+        except Cancelled:
+            raise
+        except ValueError as exc:
+            raise ValueError(f"Rule-Based Segmentation could not find the left ventricle: {exc}") from exc
+        predict_rule_masks(ctl, phase_groups, analysis)
+        ctl.log("NOTE: Rule-Based Segmentation has no myocardium: mass, wall thickness and strain "
+                "are not available for this result. Slices that the method left out stay empty.")
     elif model == MODEL_PULSE:
         predict_pulse_masks(ctl, phase_groups, predictor, int(orientation),
                             bool(reverse_slices), bool(keep_largest))
@@ -1439,9 +2060,10 @@ def stored_model_family(grid_dir, filename):
         except Exception:
             continue
         lowered = name.lower()
-        for family in ("cinema", "pulse", "fcn"):
+        for family in ("cinema", "pulse", "fcn", "rule-based"):
             if family in lowered:
-                return MODEL_LABELS[{"cinema": MODEL_CINEMA, "pulse": MODEL_PULSE, "fcn": MODEL_FCN}[family]]
+                return MODEL_LABELS[{"cinema": MODEL_CINEMA, "pulse": MODEL_PULSE, "fcn": MODEL_FCN,
+                                     "rule-based": MODEL_RULES}[family]]
         return None
     return None
 
@@ -1486,6 +2108,15 @@ class SegmentTab(TaskTab):
         self.model_combo.addItems([MODEL_LABELS[key] for key in MODEL_KEYS])
         self.model_combo.setCurrentIndex(MODEL_KEYS.index(MODEL_CINEMA))
         self.model_combo.currentIndexChanged.connect(self._model_changed)
+        self.model_combo.setToolTip(
+            "FCN, CineMA and PULSE are trained networks.\n"
+            "Rule-Based Segmentation uses no network: the left-ventricular blood pool is found "
+            "with rays from the middle of the cavity to the dark myocardium (brightness "
+            "threshold), slice by slice and phase by phase, and slices that do not show a "
+            "contracting left ventricle are left out. It gives the LV cavity only (no wall: no "
+            "mass, thickness or strain) and needs bright-blood cines. Its results are saved in the "
+            "same grid format, so the 3D Viewer shows volumes and EF from it like from the "
+            "networks. Left ventricle only.")
         self.form.addRow(indented("Segmentation model"), self.model_combo)
         self.structure_combo = QComboBox()
         self.structure_combo.addItem("Left ventricle (LV)", STRUCTURE_LV)
@@ -1532,6 +2163,7 @@ class SegmentTab(TaskTab):
         self.seed_combo = QComboBox()
         for seed in CINEMA_SEEDS:
             self.seed_combo.addItem(f"Seed {seed}", seed)
+        self.seed_combo.addItem("All seeds", None)
         self.form.addRow(indented("CineMA model copy"), self.seed_combo)
         self.orient_combo = QComboBox()  # CineMA only
         self.orient_combo.addItems(list(ORIENTATIONS))
@@ -1572,7 +2204,9 @@ class SegmentTab(TaskTab):
             self.seed_combo: "The same network was trained three times on the same data, each time "
                 "starting from a different random seed (0, 1 or 2): the random starting values "
                 "and data order differ, so the three copies give slightly different outlines. "
-                "None is better in general; pick one and keep it for comparable results.",
+                "None is better in general; pick one and keep it for comparable results.\n"
+                "'All seeds' runs all three copies and averages their class probabilities "
+                "(usually slightly smoother and more stable, about 3 times slower).",
             self.orient_combo: self.orient_combo.toolTip(),
             self.pulse_fold_combo: "PULSE: 'All folds' averages the 5 models trained on different "
                 "data splits (best, slowest). A single fold is about 5 times faster but slightly "
@@ -1637,7 +2271,14 @@ class SegmentTab(TaskTab):
         # one selected checkpoint leaves nothing to choose, so the list is greyed out then
         self._set_needed((self.pulse_fold_combo,),
                          model == MODEL_PULSE and getattr(self, "pulse_info", {}).get("kind") != "single")
-        self._set_needed((self.orient_combo, self.reverse_check, self.keep_check), model != MODEL_FCN)
+        self._set_needed((self.orient_combo, self.reverse_check, self.keep_check),
+                         model not in (MODEL_FCN, MODEL_RULES))
+        if model == MODEL_RULES:  # LV cavity only
+            if self.structure_combo.currentData() != STRUCTURE_LV:
+                self.structure_combo.blockSignals(True)
+                self.structure_combo.setCurrentIndex(self.structure_combo.findData(STRUCTURE_LV))
+                self.structure_combo.blockSignals(False)
+        self._set_needed((self.structure_combo,), model != MODEL_RULES)
 
     def make_job(self):
         ctx = self.ctx
@@ -1652,6 +2293,9 @@ class SegmentTab(TaskTab):
                              f"{source}\n\nRun Re-Organise for this patient first, and check the "
                              "re-organised folder on the Setup tab.")
         structure = self.structure_combo.currentData()
+        if model == MODEL_RULES and structure != STRUCTURE_LV:
+            raise ValueError("Rule-Based Segmentation gives the left-ventricular cavity only. "
+                             "Choose 'Left ventricle (LV)'.")
         if model == MODEL_FCN:
             wanted = []
             if structure != STRUCTURE_RV:
@@ -1690,7 +2334,8 @@ class SegmentTab(TaskTab):
             other_name, other_file = (("right", RV_NPZ_FILENAME) if structure == STRUCTURE_LV
                                       else ("left", NPZ_FILENAME))
             used = stored_model_family(target, other_file)
-            if used is not None and used != MODEL_LABELS[model]:
+            rules = MODEL_LABELS[MODEL_RULES]
+            if used is not None and used != MODEL_LABELS[model] and rules not in (used, MODEL_LABELS[model]):
                 this_name = "left" if structure == STRUCTURE_LV else "right"
                 raise ValueError(
                     f"The {other_name} ventricle of {slot_name(ctx, slot)} was segmented with {used}, "
@@ -1710,9 +2355,15 @@ class SegmentTab(TaskTab):
             if QMessageBox.question(
                     self, APP_NAME,
                     "These already exist in:\n" + str(target) + "\n\n" + "\n".join(parts)
-                    + "\n\nThey will be overwritten (the structure you did not choose is kept).\n"
-                    "To keep them, cancel and save to the other result (or change the folder on "
-                    "the Setup tab).\n\nContinue?") != QMessageBox.Yes:
+                    + "\n\nThe " + {STRUCTURE_LV: "left-ventricle", STRUCTURE_RV: "right-ventricle",
+                                       STRUCTURE_BOTH: "left- and right-ventricle"}[structure]
+                    + " files listed above will be replaced by the new segmentation."
+                    + ("" if structure == STRUCTURE_BOTH else
+                       "\nThe " + ("right" if structure == STRUCTURE_LV else "left")
+                       + " ventricle of this result is not touched.")
+                    + "\n\nTo keep the old files, click No. Then, on the Setup tab, type a different "
+                    f"results folder for {slot_name(ctx, slot)} (the folder shown above is the one that "
+                    "would be overwritten), and run Segment again.\n\nOverwrite the files above?") != QMessageBox.Yes:
                 return None
 
         args = (source, target, model, ctx.outer_weights, ctx.inner_weights,

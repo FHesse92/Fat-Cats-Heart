@@ -895,7 +895,7 @@ class SetupTab(QWidget):
                 self.b_widgets += [caption, row]  # greyed out until Patient B has a name
             form.addRow(caption, row)
         self.gpu_edit = QLineEdit(ctx.gpu)
-        self.gpu_edit.setPlaceholderText("If left blank, GPU automatically chosen")
+        self.gpu_edit.setPlaceholderText("If left blank, available GPU automatically chosen")
         tip = ("Which GPU to use. Examples:\n"
                "0  - the first GPU (most common)\n"
                "1  - the second GPU\n"

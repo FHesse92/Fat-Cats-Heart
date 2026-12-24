@@ -91,6 +91,54 @@ def classify_image(item):
     return "OTHER", safe_name(description)
 
 
+REPORT_NAME = "grouping_report.csv"
+STATUS_NONE, STATUS_UP_TO_DATE, STATUS_DIFFERENT = "none", "up_to_date", "different"
+
+
+def reorganisation_status(input_dir, output_dir):
+    """Is the output folder already the re-organised copy of the input folder?
+
+    Returns (status, text). STATUS_NONE: nothing re-organised there yet. STATUS_UP_TO_DATE: every
+    image of the grouping report is in the output, nothing is missing or extra, and no readable DICOM in
+    the input is absent from the report. STATUS_DIFFERENT: the folder has files, but it does not match
+    the input (images added or removed, or copies left by an earlier run)."""
+    input_dir, output_dir = Path(input_dir), Path(output_dir)
+    report = output_dir / REPORT_NAME
+    if not output_dir.is_dir() or not any(output_dir.iterdir()):
+        return STATUS_NONE, ""
+    if not report.is_file():
+        return STATUS_NONE, ""
+    try:
+        with report.open(newline="", encoding="utf-8-sig") as handle:
+            rows = list(csv.DictReader(handle))
+        sources = {str(Path(r["source_file"])) for r in rows}
+        outputs = [Path(r["output_file"]) for r in rows]
+    except Exception:  # noqa: BLE001
+        return STATUS_DIFFERENT, "the grouping report in it cannot be read"
+    missing = [o for o in outputs if not o.is_file()]
+    if missing:
+        return STATUS_DIFFERENT, f"{len(missing):,} images of the grouping report are missing from it"
+    in_output = sum(1 for p in output_dir.rglob("*") if p.is_file()) - 1  # without the report
+    if in_output != len(outputs):
+        return STATUS_DIFFERENT, (f"it holds {in_output:,} files but the grouping report lists "
+                                  f"{len(outputs):,} (copies from an earlier run?)")
+    in_res, out_res = input_dir.resolve(), output_dir.resolve()
+    unseen = 0
+    for path in input_dir.rglob("*"):
+        if not path.is_file() or str(path) in sources:
+            continue
+        if in_res in out_res.parents and out_res in path.resolve().parents:
+            continue
+        try:
+            if reorg_metadata(path) is not None:
+                unseen += 1
+        except Exception:  # noqa: BLE001 - not a DICOM
+            pass
+    if unseen:
+        return STATUS_DIFFERENT, f"{unseen:,} DICOM images in the raw folder are not in it yet"
+    return STATUS_UP_TO_DATE, f"{len(outputs):,} images"
+
+
 def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
     """Copy DICOMs into <axis>/<group>/Phase_XX folders (originals are never moved)."""
     input_dir, output_dir = Path(input_dir), Path(output_dir)
@@ -423,6 +471,31 @@ class ReorganiseTab(TaskTab):
         for _, _, out in jobs:
             Path(out).mkdir(parents=True, exist_ok=True)  # a missing output folder is created
         clear = self.clear_check.isChecked()
+        if not clear:
+            # catch: do not copy everything a second time (that doubles every image and phase)
+            todo = []
+            for key, raw, out in jobs:
+                status, detail = reorganisation_status(raw, out)
+                name = slot_name(self.ctx, key)
+                if status == STATUS_UP_TO_DATE:
+                    QMessageBox.information(
+                        self, APP_NAME,
+                        f"{name}: the re-organised folder is already up to date ({detail}), so it "
+                        f"should not be run again.\n\n{out}\n\nRunning it again would copy every "
+                        "image a second time and double the number of phases. To redo it from "
+                        "scratch, tick 'Delete the previous output folder first'.")
+                elif status == STATUS_DIFFERENT:
+                    QMessageBox.warning(
+                        self, APP_NAME,
+                        f"{name}: the output folder already holds re-organised images, but it does "
+                        f"not match the raw folder: {detail}.\n\n{out}\n\nRunning it again on top "
+                        "would add copies. Tick 'Delete the previous output folder first' and run "
+                        "again to rebuild it cleanly.")
+                else:
+                    todo.append((key, raw, out))
+            if not todo:
+                return None
+            jobs = todo
         if clear and QMessageBox.question(
                 self, APP_NAME,
                 "This will permanently delete:\n\n" + "\n".join(out for _, _, out in jobs)
