@@ -11,6 +11,7 @@ GUI: ViewerTab (loaded by Main)
 """
 
 from html import escape
+import csv
 import json
 import numpy as np
 import traceback
@@ -47,6 +48,7 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -59,6 +61,7 @@ from PyQt5.QtWidgets import (
 from Reorganise import RICH_ROLE, RichComboBox, name_html  # drop-down that can colour a word
 from Main import (
     APP_NAME,
+    Cancelled,
     DISPLACEMENT_FILENAME,
     PHASE_MATCH_MODES,
     RV_DISPLACEMENT_FILENAME,
@@ -272,9 +275,28 @@ def _lv_centerline_from_cavity(phase_data):
     return centers, tangent
 
 
+STRAIN_BAND_VOXELS = 10      # margin around the ED LV masks: the smoothing, the gradient and the interpolation reach 5
+
+
+def strain_box(ed_phase_data, margin=STRAIN_BAND_VOXELS):
+    """Slices (z, y, x) that hold the ED left ventricle plus a safety margin, or None for the whole volume."""
+    mask = np.asarray(ed_phase_data["inner"], bool) | np.asarray(ed_phase_data["outer"], bool)
+    if not mask.any():
+        return None
+    box = []
+    for axis in range(3):
+        other = tuple(a for a in range(3) if a != axis)
+        where = np.flatnonzero(mask.any(axis=other))
+        box.append(slice(max(int(where[0]) - margin, 0), min(int(where[-1]) + margin + 1, mask.shape[axis])))
+    box = tuple(box)
+    if all(b.start == 0 and b.stop == n for b, n in zip(box, mask.shape)):
+        return None
+    return box
+
+
 def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
                                        displacement_sign=1.0,
-                                       smoothing_sigma=0.75):
+                                       smoothing_sigma=0.75, crop=True):
     """Calculate LV radial, circumferential and longitudinal Green-Lagrange strain.
 
     The ED cavity centerline defines the local long axis. Radial points from
@@ -282,6 +304,13 @@ def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
     component. Circumferential is the orthogonal in-plane direction. The
     tensor is projected into this local orthonormal basis at every ED voxel.
     """
+    full_shape = np.asarray(displacement_data["field"]).shape[:3]
+    box = strain_box(ed_phase_data) if crop else None
+    if box is not None and tuple(np.asarray(ed_phase_data["x"]).shape) != tuple(full_shape):
+        box = None                      # grids differ: let the check below report it
+    if box is not None:                 # only the band around the left ventricle is differentiated
+        displacement_data = dict(displacement_data)
+        displacement_data["field"] = np.asarray(displacement_data["field"])[box]
     tensor, principal, jacobian = calculate_strain_tensor(
         displacement_data, displacement_sign, smoothing_sigma
     )
@@ -289,6 +318,9 @@ def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
     x = np.asarray(ed_phase_data["x"], dtype=np.float32)
     y = np.asarray(ed_phase_data["y"], dtype=np.float32)
     z = np.asarray(ed_phase_data["z"], dtype=np.float32)
+    if box is not None:
+        x, y, z = x[box], y[box], z[box]
+        centers, long_axis = centers[box[0]], long_axis[box[0]]
     shape = x.shape
     if tensor.shape[:3] != shape:
         raise ValueError(
@@ -333,6 +365,11 @@ def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
     fields["Strain_Longitudinal_pct"] = np.einsum(
         "...i,...ij,...j->...", longitudinal, tensor, longitudinal
     ).astype(np.float32) * 100.0
+    if box is not None:                 # back onto the full grid; outside the band stays empty (NaN)
+        for name, band in list(fields.items()):
+            whole = np.full(full_shape, np.nan, dtype=np.float32)
+            whole[box] = band
+            fields[name] = whole
     return fields
 
 
@@ -835,6 +872,8 @@ class EfPlot(QWidget):
 # ============================================================
 
 
+RADIAL_STRAIN_NAME = "Radial strain (i.e. thickening)"
+
 STRAIN_KEYS = {
     "Maximum principal strain": "Strain_MaxPrincipal_pct",
     "Minimum principal strain": "Strain_MinPrincipal_pct",
@@ -842,7 +881,7 @@ STRAIN_KEYS = {
     "Strain patient Y": "Strain_PatientY_pct",
     "Strain patient Z": "Strain_PatientZ_pct",
     "Volumetric strain": "Strain_Volumetric_pct",
-    "Radial strain": "Strain_Radial_pct",
+    RADIAL_STRAIN_NAME: "Strain_Radial_pct",
     "Circumferential strain": "Strain_Circumferential_pct",
     "Longitudinal strain": "Strain_Longitudinal_pct",
 }
@@ -854,6 +893,71 @@ DISPLACEMENT_KEYS = {
     "Displacement Y": "Displacement_Y_mm",
     "Displacement Z": "Displacement_Z_mm",
 }
+
+
+# displacement split along the cavity axes (curves only; these are not surface colourings)
+COMPONENT_KEYS = {
+    "Displacement radial (outward +, inward -)": "Displacement_Radial_mm",
+    "Displacement along the long axis (towards the last slice +)": "Displacement_Axial_mm",
+    "Displacement around the axis (twist)": "Displacement_Circumferential_mm",
+    "Radial displacement as % of the ED radius": "Displacement_RadialPct",
+}
+RADIAL_PCT_NAME = "Radial displacement as % of the ED radius"
+FIELD_KEYS = {**STRAIN_KEYS, **DISPLACEMENT_KEYS, **COMPONENT_KEYS}   # menu text -> field name
+METHOD_NAMES = {"outline": "Contour polar mapping", "segmentation": "Contour-based Demons",
+                "image": "Intensity-based Demons"}
+NO_DISPLACEMENT_REASON = "No displacement field has been computed for this result. Run the Displacement tab first."
+
+
+def field_reasons(status):
+    """Which strain / displacement quantities a result offers. status: {'exists', 'method', 'wall'} as
+    ViewerTab.displacement_status gives it. Returns {menu text: None (available) or the reason why not}."""
+    reasons = {name: None for name in FIELD_KEYS}
+    if not status["exists"]:
+        return {name: NO_DISPLACEMENT_REASON for name in FIELD_KEYS}
+    if status["method"] == "outline":
+        why = ("Contour polar mapping moves the points within each slice only: there is no movement "
+               "along the long axis%s.")
+        for name, key in FIELD_KEYS.items():
+            if key == "Strain_Longitudinal_pct":
+                reasons[name] = why % ", so no longitudinal strain"
+            elif key == "Displacement_Axial_mm":
+                reasons[name] = why % ""
+            elif key == "Displacement_Circumferential_mm":
+                reasons[name] = ("Contour polar mapping keeps every point at its angle around the cavity, "
+                                 "so there is no twist.")
+            elif key == "Strain_Volumetric_pct":
+                reasons[name] = ("Contour polar mapping has no movement across slices, so this would only be "
+                                 "the change of area, not of volume.")
+            elif key == "Strain_Radial_pct" and not status.get("wall", True):
+                reasons[name] = ("Radial strain is the thickening of the wall, and this result has no wall "
+                                 "(cavity-only segmentation).")
+    return reasons
+
+
+def local_basis(points, ed_data):
+    """Unit vectors at surface points of the ED cavity: radial (away from the long axis), axial (along
+    the centreline, towards higher slice numbers) and circumferential (axial x radial). The same
+    centreline as the anatomical strain uses. Returns (radial, axial, circumferential, radius): three
+    (n, 3) arrays and the distance of each point from the axis in mm."""
+    centers, tangent = _lv_centerline_from_cavity(ed_data)
+    grid = [np.asarray(ed_data[name], dtype=np.float64) for name in "xyz"]
+    origin = np.array([g[0, 0, 0] for g in grid])
+    step = np.array([g[1, 0, 0] for g in grid]) - origin
+    spacing = float(np.linalg.norm(step))
+    if spacing <= 1e-9:
+        raise ValueError("the slices have no spacing")
+    points = np.asarray(points, dtype=np.float64)
+    position = np.clip(((points - origin) @ (step / spacing)) / spacing, 0.0, len(centers) - 1.0)
+    index = np.arange(len(centers), dtype=np.float64)
+    centre = np.stack([np.interp(position, index, centers[:, c]) for c in range(3)], axis=1)
+    axial = np.stack([np.interp(position, index, tangent[:, c]) for c in range(3)], axis=1)
+    axial /= np.maximum(np.linalg.norm(axial, axis=1, keepdims=True), 1e-12)
+    offset = points - centre
+    radial = offset - np.sum(offset * axial, axis=1, keepdims=True) * axial
+    radius = np.linalg.norm(radial, axis=1)
+    radial /= np.maximum(radius[:, None], 1e-12)
+    return radial, axial, np.cross(axial, radial), radius
 
 
 def cached(cache, key, loader, limit):
@@ -868,7 +972,15 @@ def cached(cache, key, loader, limit):
     return value
 
 
-INFO_HEADERS = ("Patient", "Surface", "Phase", "ED reference", "Points", "Triangles", "Non-LV masks")
+INFO_HEADERS = ("Patient", "Surface", "Phase", "ED reference", "Slices", "Points", "Triangles", "Non-LV masks")
+
+
+def slice_text(mask):
+    """'n of N': the short-axis slices that hold this surface (any voxel of its mask) of all slices in the stack."""
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim != 3:
+        return "-"
+    return f"{int(mask.reshape(mask.shape[0], -1).any(axis=1).sum())} of {mask.shape[0]}"
 DISTANCE_HEADERS = ("Surface", "Mean (mm)", "95th percentile (mm)", "Max (mm)")
 BOX_STYLE = ("border: 1px solid #b98a8a; border-radius: 3px; background: #ffffff; padding: 2px 8px;")
 
@@ -1061,6 +1173,580 @@ class ColourScaleDialog(QDialog):
         return self.bar_width.value() / 100.0, self.bar_height.value() / 100.0
 
 
+def vertex_areas(mesh):
+    """Area share of every vertex (a third of each triangle around it), in mm^2."""
+    surface = mesh if mesh.is_all_triangles else mesh.triangulate()
+    points = np.asarray(surface.points, dtype=np.float64)
+    triangles = np.asarray(surface.faces).reshape(-1, 4)[:, 1:]
+    a, b, c = (points[triangles[:, i]] for i in range(3))
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    weights = np.zeros(len(points))
+    for i in range(3):
+        np.add.at(weights, triangles[:, i], area / 3.0)
+    return weights
+
+
+def lateral_weights(mesh, axis, spacing_mm, max_axial=0.6):
+    """Vertex weights (area shares) with the flat ends of a surface left out.
+
+    The surface of a segmented cavity is closed at the first and last slice by flat caps; radial and
+    circumferential strain mean nothing there. A vertex is dropped when its normal points mostly along
+    the through-plane axis (|n . axis| > max_axial), or when it lies within half a slice of either end
+    of the surface along that axis. Returns (weights, number of vertices dropped)."""
+    surface = mesh if mesh.is_all_triangles else mesh.triangulate()
+    points = np.asarray(surface.points, dtype=np.float64)
+    triangles = np.asarray(surface.faces).reshape(-1, 4)[:, 1:]
+    a, b, c = (points[triangles[:, i]] for i in range(3))
+    face = np.cross(b - a, c - a)                    # length = 2 x area, direction = normal
+    normals = np.zeros_like(points)
+    for i in range(3):
+        np.add.at(normals, triangles[:, i], face)
+    length = np.linalg.norm(normals, axis=1)
+    normals = normals / np.where(length > 0, length, 1.0)[:, None]
+    axis = np.asarray(axis, dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    along = points @ axis
+    keep = (np.abs(normals @ axis) <= max_axial) \
+        & (along > along.min() + 0.5 * spacing_mm) & (along < along.max() - 0.5 * spacing_mm)
+    weights = vertex_areas(mesh) * keep
+    return weights, int((~keep).sum())
+
+
+def surface_statistics(values, weights):
+    """(area-weighted mean, area-weighted standard deviation, median) of values on a surface;
+    non-finite values are ignored."""
+    values = np.asarray(values, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+    keep = np.isfinite(values) & (weights > 0)
+    if not keep.any():
+        return float("nan"), float("nan"), float("nan")
+    values, weights = values[keep], weights[keep]
+    mean = float(np.average(values, weights=weights))
+    sd = float(np.sqrt(np.average((values - mean) ** 2, weights=weights)))
+    return mean, sd, float(np.median(values))
+
+
+def mask_perimeter(mask, row_mm, col_mm, sigma=0.8):
+    """Length (mm) of the outline of a 2D mask. The mask is smoothed a little and the outline taken
+    at its 0.5 level (marching squares, sub-pixel), so the value does not jump with pixel staircases."""
+    field = gaussian_filter(np.pad(np.asarray(mask, dtype=np.float64), 2), sigma)
+    tl, tr, bl, br = field[:-1, :-1], field[:-1, 1:], field[1:, :-1], field[1:, 1:]
+    rows, cols = np.mgrid[0:tl.shape[0], 0:tl.shape[1]].astype(np.float64)
+    level = 0.5
+
+    def cross(a, b):
+        return (a >= level) != (b >= level)
+
+    def frac(a, b):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(b != a, (level - a) / (b - a), 0.5)
+
+    crossing = [cross(tl, tr), cross(tr, br), cross(bl, br), cross(tl, bl)]       # top, right, bottom, left
+    points = [(rows, cols + frac(tl, tr)), (rows + frac(tr, br), cols + 1.0),
+              (rows + 1.0, cols + frac(bl, br)), (rows + frac(tl, bl), cols)]
+    count = sum(c.astype(int) for c in crossing)
+    scale = np.array([row_mm, col_mm])
+
+    def length(p, q):
+        return np.hypot((p[0] - q[0]) * row_mm, (p[1] - q[1]) * col_mm)
+
+    total = 0.0
+    two = count == 2
+    if two.any():
+        first = np.full(tl.shape, -1); last = np.full(tl.shape, -1)
+        for e in range(4):
+            first = np.where(crossing[e] & (first < 0), e, first)
+            last = np.where(crossing[e], e, last)
+        for a in range(4):
+            for b in range(a + 1, 4):
+                sel = two & (first == a) & (last == b)
+                if sel.any():
+                    total += float(length((points[a][0][sel], points[a][1][sel]),
+                                          (points[b][0][sel], points[b][1][sel])).sum())
+    four = count == 4
+    if four.any():
+        centre_in = (tl + tr + bl + br) / 4.0 >= level
+        for pairs, sel in ((((0, 3), (1, 2)), four & centre_in), (((0, 1), (2, 3)), four & ~centre_in)):
+            for a, b in pairs:
+                if sel.any():
+                    total += float(length((points[a][0][sel], points[a][1][sel]),
+                                          (points[b][0][sel], points[b][1][sel])).sum())
+    return total
+
+
+def outline_strain(lengths, ref_index, min_mm=5.0):
+    """Circumferential strain from outline lengths. lengths: (frames, slices) in mm. Per frame the
+    slices that have an outline both there and at ED are averaged, weighted by their ED length.
+    Returns {'gl', 'eng', 'used'}: Green-Lagrange (the viewer's definition), engineering
+    (L / L_ED - 1), and the number of slices behind each frame."""
+    lengths = np.asarray(lengths, dtype=np.float64)
+    reference = lengths[ref_index]
+    gl, eng, used = [], [], []
+    for row in lengths:
+        ok = (reference >= min_mm) & (row >= min_mm)
+        if not ok.any():
+            gl.append(float("nan")); eng.append(float("nan")); used.append(0)
+            continue
+        ratio = row[ok] / reference[ok]
+        weight = reference[ok]
+        eng.append(float(np.average(ratio - 1.0, weights=weight)) * 100.0)
+        gl.append(float(np.average(0.5 * (ratio ** 2 - 1.0), weights=weight)) * 100.0)
+        used.append(int(ok.sum()))
+    return {"gl": gl, "eng": eng, "used": used}
+
+
+def thickness_strain(thickness, weights, ref_index, min_mm=1.0):
+    """Radial strain (wall thickening) from the wall thickness in every slice. thickness, weights: (frames,
+    slices); the weights are the wall areas. Per frame the slices with a wall both there and at ED are
+    averaged, weighted by their ED wall area. Returns {'gl', 'eng', 'used'} like outline_strain."""
+    thickness, weights = np.asarray(thickness, np.float64), np.asarray(weights, np.float64)
+    reference, w_ref = thickness[ref_index], weights[ref_index]
+    gl, eng, used = [], [], []
+    for row in thickness:
+        ok = (reference >= min_mm) & (row >= min_mm) & (w_ref > 0)
+        if not ok.any():
+            gl.append(float("nan")); eng.append(float("nan")); used.append(0)
+            continue
+        ratio, w = row[ok] / reference[ok], w_ref[ok]
+        eng.append(float(np.average(ratio - 1.0, weights=w)) * 100.0)
+        gl.append(float(np.average(0.5 * (ratio ** 2 - 1.0), weights=w)) * 100.0)
+        used.append(int(ok.sum()))
+    return {"gl": gl, "eng": eng, "used": used}
+
+
+CURVE_COLOURS = {"A": "#2f6fe0", "B": "#f08c1e"}
+BOTH_LV = "LV Cavity and LV Wall"
+
+
+def curve_key(result, part):
+    return f"{result}|{part}"
+
+
+def curve_result(key):
+    return key.split("|")[0]
+
+
+class CurvePlot(QWidget):
+    """Mean (or median) of a field over a surface against frame, one curve per result, with an
+    optional +-1 SD band and a dashed marker at the frame shown. Drawn with QPainter."""
+
+    def __init__(self):
+        super().__init__()
+        self.series = {}   # "A|LV Cavity" -> dict(frames, centre, sd)
+        self.extra = {}    # result -> dict(frames, values): a second curve (dashed), e.g. from the outline
+        self.cursors = {}  # result -> frame shown now
+        self.names = {}
+        self.band = True
+        self.unit = ""
+        self.title = ""
+        self.setMinimumHeight(260)
+        self.setMouseTracking(True)
+
+    def set_data(self, series, names, unit, title, band, extra=None, extra_label=""):
+        self.series, self.names, self.unit, self.title, self.band = series, names, unit, title, band
+        self.two_parts = len({k.split("|")[1] for k in series if "|" in k}) > 1
+        self.extra, self.extra_label = extra or {}, extra_label
+        self.update()
+
+    def set_cursors(self, cursors):
+        self.cursors = cursors
+        self.update()
+
+    def _colour(self, key):
+        """Colour of the result; the second surface of the same result (the wall) is a lighter tone."""
+        colour = QColor(CURVE_COLOURS.get(curve_result(key), "#555555"))
+        if getattr(self, "two_parts", False) and key.endswith("|LV Wall"):
+            colour = colour.lighter(150)
+        return colour
+
+    def _rect(self):
+        return QRectF(62, 24, max(self.width() - 62 - 16, 10), max(self.height() - 24 - 40, 10))
+
+    def _ranges(self):
+        frames = [f for s in self.series.values() for f in s["frames"]]
+        lows, highs = [0.0], [0.0]
+        for e in self.extra.values():
+            values = np.asarray(e["values"], float)
+            if np.isfinite(values).any():
+                lows.append(float(np.nanmin(values))); highs.append(float(np.nanmax(values)))
+        for s in self.series.values():
+            centre, sd = np.asarray(s["centre"], float), np.asarray(s["sd"], float)
+            spread = sd if self.band else np.zeros_like(sd)
+            ok = np.isfinite(centre)
+            if ok.any():
+                lows.append(float(np.nanmin(centre[ok] - spread[ok])))
+                highs.append(float(np.nanmax(centre[ok] + spread[ok])))
+        if not frames:
+            return (0.0, 1.0), (-1.0, 1.0)
+        y0, y1 = min(lows), max(highs)
+        if y1 - y0 < 1e-9:
+            y0, y1 = y0 - 1.0, y1 + 1.0
+        pad = 0.06 * (y1 - y0)
+        x0, x1 = float(min(frames)), float(max(frames))
+        return (x0, x1 if x1 > x0 else x0 + 1.0), (y0 - pad, y1 + pad)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        palette = self.palette()
+        text_colour, grid_colour = palette.windowText().color(), QColor(160, 160, 160, 90)
+        rect = self._rect()
+        painter.setPen(text_colour)
+        painter.drawText(QRectF(0, 2, self.width(), 18), Qt.AlignCenter, self.title)
+        if not self.series:
+            painter.drawText(rect, Qt.AlignCenter, "Press 'Draw curve' to calculate.")
+            return
+        (x0, x1), (y0, y1) = self._ranges()
+        px = lambda x: rect.left() + (x - x0) / (x1 - x0) * rect.width()
+        py = lambda y: rect.bottom() - (y - y0) / (y1 - y0) * rect.height()
+        font = QFont(self.font()); font.setPointSizeF(max(font.pointSizeF() - 1, 7)); painter.setFont(font)
+        steps = 5
+        for i in range(steps + 1):
+            y = y0 + (y1 - y0) * i / steps
+            painter.setPen(QPen(grid_colour, 1)); painter.drawLine(QPointF(rect.left(), py(y)), QPointF(rect.right(), py(y)))
+            painter.setPen(text_colour)
+            painter.drawText(QRectF(0, py(y) - 8, rect.left() - 5, 16), Qt.AlignRight | Qt.AlignVCenter, f"{y:.1f}")
+        frames = sorted({int(f) for s in self.series.values() for f in s["frames"]})
+        stride = max(1, len(frames) // 10)
+        for f in frames[::stride]:
+            painter.setPen(text_colour)
+            painter.drawText(QRectF(px(f) - 20, rect.bottom() + 3, 40, 14), Qt.AlignCenter, str(f))
+        painter.drawText(QRectF(rect.left(), rect.bottom() + 20, rect.width(), 16), Qt.AlignCenter, "Frame (cardiac phase)")
+        painter.save(); painter.translate(12, rect.center().y()); painter.rotate(-90)
+        painter.drawText(QRectF(-100, -8, 200, 16), Qt.AlignCenter, self.unit); painter.restore()
+        painter.setPen(QPen(QColor(120, 120, 120), 1, Qt.DashLine))
+        painter.drawLine(QPointF(rect.left(), py(0)), QPointF(rect.right(), py(0)))
+        for result, s in self.series.items():
+            colour = self._colour(result)
+            square = getattr(self, "two_parts", False) and result.endswith("|LV Wall")
+            f_, c_, d_ = np.asarray(s["frames"], float), np.asarray(s["centre"], float), np.asarray(s["sd"], float)
+            ok = np.isfinite(c_)
+            if self.band and ok.sum() > 1:
+                polygon = QPolygonF([QPointF(px(a), py(b + d)) for a, b, d in zip(f_[ok], c_[ok], d_[ok])]
+                                    + [QPointF(px(a), py(b - d)) for a, b, d in zip(f_[ok][::-1], c_[ok][::-1], d_[ok][::-1])])
+                fill = QColor(colour); fill.setAlpha(45)
+                painter.setPen(Qt.NoPen); painter.setBrush(fill); painter.drawPolygon(polygon); painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(colour, 2))
+            previous = None
+            for a, b in zip(f_[ok], c_[ok]):
+                point = QPointF(px(a), py(b))
+                if previous is not None:
+                    painter.drawLine(previous, point)
+                previous = point
+            painter.setBrush(colour)
+            for a, b in zip(f_[ok], c_[ok]):
+                if square:
+                    painter.drawRect(QRectF(px(a) - 2.2, py(b) - 2.2, 4.4, 4.4))
+                else:
+                    painter.drawEllipse(QPointF(px(a), py(b)), 2.2, 2.2)
+            painter.setBrush(Qt.NoBrush)
+            e = self.extra.get(result)
+            if e is not None:
+                painter.setPen(QPen(colour.darker(130), 2.5, Qt.DashLine))
+                previous = None
+                for a, b in zip(e["frames"], e["values"]):
+                    if not np.isfinite(b):
+                        previous = None
+                        continue
+                    point = QPointF(px(a), py(b))
+                    if previous is not None:
+                        painter.drawLine(previous, point)
+                    previous = point
+            cursor = self.cursors.get(result)
+            if cursor is not None and x0 <= cursor <= x1:
+                painter.setPen(QPen(colour, 1, Qt.DashLine))
+                painter.drawLine(QPointF(px(cursor), rect.top()), QPointF(px(cursor), rect.bottom()))
+        x = rect.left() + 8
+        for result in self.series:
+            painter.setPen(QPen(self._colour(result), 3))
+            painter.drawLine(QPointF(x, rect.top() + 9), QPointF(x + 18, rect.top() + 9))
+            painter.setPen(text_colour)
+            label = self.names.get(result, result)
+            painter.drawText(QRectF(x + 22, rect.top() + 1, 200, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+            x += 30 + 7 * len(label)
+        if self.extra:
+            painter.setPen(QPen(QColor(90, 90, 90), 2.5, Qt.DashLine))
+            painter.drawLine(QPointF(x, rect.top() + 9), QPointF(x + 18, rect.top() + 9))
+            painter.setPen(text_colour)
+            painter.drawText(QRectF(x + 22, rect.top() + 1, 300, 16), Qt.AlignLeft | Qt.AlignVCenter, self.extra_label)
+
+    def mouseMoveEvent(self, event):
+        if not self.series:
+            return
+        rect = self._rect()
+        (x0, x1), (y0, y1) = self._ranges()
+        best, text = 12.0, None
+        for result, s in self.series.items():
+            for f, c, d in zip(s["frames"], s["centre"], s["sd"]):
+                if not np.isfinite(c):
+                    continue
+                dx = rect.left() + (f - x0) / (x1 - x0) * rect.width() - event.x()
+                dy = rect.bottom() - (c - y0) / (y1 - y0) * rect.height() - event.y()
+                if (dx * dx + dy * dy) ** 0.5 < best:
+                    best = (dx * dx + dy * dy) ** 0.5
+                    text = f"{self.names.get(result, result)}, frame {int(f)}: {c:.2f} {self.unit.split('(')[-1].rstrip(')')}  (SD {d:.2f})"
+        for result, e in self.extra.items():
+            for f, c in zip(e["frames"], e["values"]):
+                if not np.isfinite(c):
+                    continue
+                dx = rect.left() + (f - x0) / (x1 - x0) * rect.width() - event.x()
+                dy = rect.bottom() - (c - y0) / (y1 - y0) * rect.height() - event.y()
+                if (dx * dx + dy * dy) ** 0.5 < best:
+                    best = (dx * dx + dy * dy) ** 0.5
+                    text = f"{self.names.get(result, result)}, frame {int(f)}, {self.extra_label}: {c:.2f} %"
+        if text:
+            QToolTip.showText(event.globalPos(), text, self)
+
+
+class SurfaceCurveDialog(QDialog):
+    """Average of a field (strain, displacement) over a whole surface, frame by frame."""
+
+    def __init__(self, viewer):
+        super().__init__(viewer)
+        self.viewer = viewer
+        self.setWindowTitle("Strain and displacement curves")
+        self.setModal(False)
+        self.resize(760, 560)
+        layout = QVBoxLayout(self)
+        form = QGridLayout()
+        self.field_combo = QComboBox()
+        for name in list(STRAIN_KEYS) + list(DISPLACEMENT_KEYS) + list(COMPONENT_KEYS):
+            self.field_combo.addItem(name)
+        self.field_combo.setCurrentText("Circumferential strain")
+        self.field_combo.setToolTip(
+            "The quantity to average over the surface. Strain is Green-Lagrange strain relative to "
+            "the end-diastolic (ED) frame, in %, so it is 0 at ED; negative means shortening. "
+            "Displacement is the movement of the surface points from their ED position, in mm. The radial, "
+            "long-axis and twist versions split it along the cavity axis: radial is the wall moving "
+            "in (negative) or out, which is what circumferential strain depends on. 'Radial displacement as % of "
+            "the ED radius' is the change of circumference the field implies at the wall: compare it with "
+            "the dashed outline curve (engineering).")
+        self.part_combo = QComboBox()
+        self.part_combo.setToolTip("Which surface to average over. 'LV Cavity' is the inner (endocardial) "
+                                   "surface; 'LV Wall' is the myocardium surface (inner and outer). "
+                                   "'LV Cavity and LV Wall' draws both (the wall in a lighter tone).")
+        self._last_ticked = None
+        self.stat_combo = QComboBox()
+        self.stat_combo.addItem("Mean (weighted by surface area)", "mean")
+        self.stat_combo.addItem("Median (ignores outliers)", "median")
+        self.stat_combo.setToolTip("The median is not pulled by a few noisy patches, so comparing it with "
+                                   "the mean shows how much of the average is noise.")
+        self.band_check = QCheckBox("Show spread (+-1 SD over the surface)")
+        self.band_check.setChecked(True)
+        self.band_check.stateChanged.connect(lambda *_: self.redraw())
+        self.stat_combo.currentIndexChanged.connect(lambda *_: self.redraw())
+        self.field_combo.currentIndexChanged.connect(lambda *_: self.draw())
+        self.part_combo.currentIndexChanged.connect(lambda *_: self.draw())
+        form.addWidget(QLabel("Quantity"), 0, 0); form.addWidget(self.field_combo, 0, 1)
+        form.addWidget(QLabel("Surface"), 0, 2); form.addWidget(self.part_combo, 0, 3)
+        form.addWidget(QLabel("Average"), 1, 0); form.addWidget(self.stat_combo, 1, 1)
+        form.addWidget(self.band_check, 1, 2, 1, 2)
+        self.outline_check = QCheckBox("Outline based circumferential strain")
+        self.outline_check.setChecked(True)
+        self.outline_check.setToolTip(
+            "Circumferential strain taken from your segmentation alone: the length of the cavity outline "
+            "in every slice, compared with its length at ED, averaged over the slices (weighted by ED "
+            "length). It needs no registration, so it shows what the registration should reach. "
+            "Only for circumferential strain, and only on the cavity.")
+        self.outline_check.stateChanged.connect(lambda *_: self.draw())
+        self.outline_def = QComboBox()
+        self.outline_def.addItem("Green-Lagrange (the viewer's strain)", "gl")
+        self.outline_def.addItem("Engineering (change in length)", "eng")
+        self.outline_def.setToolTip("Which definition of strain, for the surface curve and the dashed outline "
+                                    "curve alike. Green-Lagrange = (L^2 / L_ED^2 - 1) / 2, the definition the "
+                                    "viewer's maps use. Engineering = L / L_ED - 1, the one most papers quote; "
+                                    "it is deeper. (Volumetric strain and displacements are not affected.)")
+        self._outline_tip = self.outline_check.toolTip()
+        self._definition_tip = self.outline_def.toolTip()
+        self.outline_def.currentIndexChanged.connect(lambda *_: self.redraw())
+        form.addWidget(self.outline_check, 2, 0, 1, 2)
+        form.addWidget(self.outline_def, 2, 2, 1, 2)
+        self.caps_check = QCheckBox("Leave out the flat ends of the surface (cut by the first and last slice)")
+        self.caps_check.setChecked(True)
+        self.caps_check.setToolTip(
+            "The surface of a segmented cavity is closed at the first and last slice by flat caps. Radial "
+            "and circumferential strain mean nothing there, and they would dominate the average. Ticked: "
+            "only the side wall is averaged.")
+        self.caps_check.stateChanged.connect(lambda *_: self.draw())
+        form.addWidget(self.caps_check, 3, 0, 1, 4)
+        layout.addLayout(form)
+        self.plot = CurvePlot()
+        layout.addWidget(self.plot, 1)
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        row = QHBoxLayout()
+        self.draw_button = QPushButton("Draw curve")
+        self.draw_button.clicked.connect(lambda *_: self.draw())
+        self.csv_button = QPushButton("Save values as CSV")
+        self.csv_button.clicked.connect(lambda *_: self.save_csv())
+        row.addWidget(self.draw_button); row.addWidget(self.csv_button); row.addStretch()
+        layout.addLayout(row)
+        self.data, self.outline = {}, {}
+
+    def prepare(self):
+        """Offer the surfaces that exist in the shown results."""
+        parts = [p for p in ("LV Cavity", "LV Wall") if p in self.viewer.available_parts(
+            self.viewer.phases[self.viewer.phase_slider.value()] if self.viewer.phases else None)]
+        current = self.part_combo.currentText()
+        self.part_combo.blockSignals(True)
+        self.part_combo.clear()
+        self.part_combo.addItems(parts or ["LV Cavity", "LV Wall"])
+        if len(parts) == 2:
+            self.part_combo.addItem(BOTH_LV)
+        if current in parts or (current == BOTH_LV and len(parts) == 2):
+            self.part_combo.setCurrentText(current)
+        self.part_combo.blockSignals(False)
+        self.follow_surface(force=True)
+        self.update_controls()
+        if self.viewer.set_choices(self.field_combo, self.viewer.quantity_reasons(), prefer="Circumferential strain"):
+            self.data = {}                        # the quantity changed: draw it again
+
+    def follow_surface(self, force=False):
+        """Average over what is shown in the 3D view: both LV surfaces when both are ticked, otherwise the
+        ticked one. It is set when the dialog opens and when the ticks change, so a choice made by hand
+        stays while the ticks stay the same. Returns True when the choice changed."""
+        ticked = tuple(p for p in self.viewer.selected_surfaces() if p.startswith("LV"))
+        if ticked == self._last_ticked and not force:
+            return False
+        self._last_ticked = ticked
+        names = [self.part_combo.itemText(i) for i in range(self.part_combo.count())]
+        if len(ticked) == 2 and BOTH_LV in names:
+            wanted = BOTH_LV
+        else:
+            usable = [p for p in ticked if p in names]
+            if not usable:
+                return False
+            wanted = usable[0]
+        if self.part_combo.currentText() == wanted:
+            return False
+        self.part_combo.blockSignals(True)
+        self.part_combo.setCurrentText(wanted)
+        self.part_combo.blockSignals(False)
+        self.data = {}                            # draw it again for the new surface
+        return True
+
+    OUTLINE_FIELDS = ("Circumferential strain", RADIAL_PCT_NAME, RADIAL_STRAIN_NAME)
+    OUTLINE_TIP = ("The dashed curve exists for circumferential strain and the radial displacement as % of the "
+                   "ED radius (from the cavity outline) and for radial strain (wall thickening, from the "
+                   "outer and cavity outlines, results with a wall only): the quantities the outlines "
+                   "give without registration.")
+    DEFINITION_TIP = ("Green-Lagrange or engineering strain applies to the strain quantities (not to volumetric "
+                      "strain, and not to displacements).")
+
+    def update_controls(self):
+        """Enable only the options that mean something for the chosen quantity."""
+        field = self.field_combo.currentText()
+        key = FIELD_KEYS.get(field, "")
+        outline_ok = field in ("Circumferential strain", RADIAL_PCT_NAME) or (
+            field == RADIAL_STRAIN_NAME and any(self.viewer.has_wall(r) for r in self.viewer.active_results()))
+        self.outline_check.setText("Outline based radial strain (i.e. thickening)" if field == RADIAL_STRAIN_NAME else
+                                   "Outline based radial displacement" if field == RADIAL_PCT_NAME else
+                                   "Outline based circumferential strain")
+        definition_ok = key in STRAIN_KEYS.values() and key != "Strain_Volumetric_pct"
+        self.outline_check.setEnabled(outline_ok)
+        self.outline_check.setToolTip(self._outline_tip if outline_ok else
+                                      f"Not available for '{field}'. " + self.OUTLINE_TIP)
+        self.outline_def.setEnabled(definition_ok)
+        self.outline_def.setToolTip(self._definition_tip if definition_ok else
+                                    f"Not used for '{field}'. " + self.DEFINITION_TIP)
+
+    def chosen_parts(self):
+        text = self.part_combo.currentText()
+        return ["LV Cavity", "LV Wall"] if text == BOTH_LV else [text]
+
+    def draw(self):
+        viewer = self.viewer
+        self.update_controls()
+        field = self.field_combo.currentText()
+        key = {**STRAIN_KEYS, **DISPLACEMENT_KEYS, **COMPONENT_KEYS}[field]
+        self.data, self.outline, notes = {}, {}, []
+        parts = self.chosen_parts()
+        for result in viewer.active_results():
+            for part in parts:
+                label = slot_name(viewer.ctx, result) + (f" ({part})" if len(parts) > 1 else "")
+                try:
+                    self.data[curve_key(result, part)] = viewer.surface_curve(
+                        result, part, key, exclude_caps=self.caps_check.isChecked())
+                    if self.caps_check.isChecked():
+                        d = self.data[curve_key(result, part)]
+                        notes.append(f"{label}: {d['dropped']} of {d['vertices']} surface points "
+                                     "(the flat ends) left out.")
+                except Cancelled:
+                    self.note.setText("Cancelled.")
+                    return
+                except Exception as error:  # noqa: BLE001
+                    notes.append(f"{label}: {error}")
+        if self.outline_check.isChecked() and field in self.OUTLINE_FIELDS:
+            for result in viewer.active_results():
+                try:
+                    if field == RADIAL_STRAIN_NAME:
+                        if not viewer.has_wall(result):
+                            notes.append(f"{slot_name(viewer.ctx, result)}: no wall, so no thickness curve.")
+                            continue
+                        self.outline[result] = viewer.wall_curve(result)
+                        what = "wall thickness"
+                    else:
+                        self.outline[result] = viewer.outline_curve(result)
+                        what = "outline"
+                    used = self.outline[result]["used"]
+                    notes.append(f"{slot_name(viewer.ctx, result)} {what}: {min(used[1:] or used)} to {max(used)} "
+                                 "slices per frame.")
+                except Exception as error:  # noqa: BLE001
+                    notes.append(f"{slot_name(viewer.ctx, result)} outline strain: {error}")
+        self.note.setText("\n".join(notes) if notes else
+                          "Each point is the average over the whole surface, taken on the ED surface "
+                          "(the same material points in every frame). Strain is 0 at ED. Hover a point for "
+                          "its value.")
+        self.redraw()
+
+    def redraw(self):
+        field, part = self.field_combo.currentText(), self.part_combo.currentText()
+        parts = self.chosen_parts()
+        stat = self.stat_combo.currentData()
+        unit = "%" if (field in STRAIN_KEYS or field == RADIAL_PCT_NAME) else "mm"
+        engineering = self.outline_def.currentData() == "eng"
+        sfx = "_eng" if engineering else ""
+        series = {r: {"frames": d["frames"], "centre": d[stat + (sfx if stat + "_eng" in d else "")],
+                      "sd": d["sd" + (sfx if "sd_eng" in d else "")]} for r, d in self.data.items()}
+        names = {k: slot_name(self.viewer.ctx, curve_result(k)) + (f" ({k.split('|')[1]})" if len(parts) > 1 else "")
+                 for k in self.data}
+        word = "Mean" if stat == "mean" else "Median"
+        kind = "eng" if field == RADIAL_PCT_NAME else self.outline_def.currentData()   # u_r / r is a change of length
+        extra = {}          # the outline curve belongs to the cavity series (or to the first one of its result)
+        for r, o in getattr(self, "outline", {}).items():
+            keys = [k for k in self.data if curve_result(k) == r]
+            if keys and field in self.OUTLINE_FIELDS:
+                target = curve_key(r, "LV Cavity") if curve_key(r, "LV Cavity") in keys else keys[0]
+                extra[target] = {"frames": o["frames"], "values": o[kind]}
+        label = ("outline based radial strain (i.e. thickening), " if field == RADIAL_STRAIN_NAME else "outline based radial displacement, " if field == RADIAL_PCT_NAME else "outline based circumferential strain, ") + \
+            ("Green-Lagrange" if kind == "gl" else "engineering")
+        self.plot.set_data(series, names, f"{field} ({unit})", f"{word} {field.lower()} over the " + (f"{part} surface" if len(parts) == 1 else "LV Cavity and LV Wall surfaces"),
+                           self.band_check.isChecked(), extra, label)
+        self.viewer.update_curve_cursors()
+
+    def save_csv(self):
+        if not self.data:
+            QMessageBox.information(self, APP_NAME, "Draw a curve first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save values", "surface_curve.csv", "CSV (*.csv)")
+        if not path:
+            return
+        field, part = self.field_combo.currentText(), self.part_combo.currentText()
+        with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            sfx = "_eng" if self.outline_def.currentData() == "eng" else ""
+            writer.writerow(["patient", "surface", "quantity", "definition", "frame", "mean", "median", "sd"])
+            for curve, d in self.data.items():
+                result, part = curve_result(curve), curve.split("|")[1]
+                eng = sfx and "mean_eng" in d
+                name = "engineering" if eng else ("Green-Lagrange" if field in STRAIN_KEYS else "")
+                for i, frame in enumerate(d["frames"]):
+                    pick = (lambda k: d[k + "_eng"][i] if eng else d[k][i])
+                    writer.writerow([slot_name(self.viewer.ctx, result), part, field, name, frame,
+                                     pick("mean"), pick("median"), pick("sd")])
+
+
 class ViewerTab(QWidget):
 
     def __init__(self, ctx):
@@ -1084,14 +1770,19 @@ class ViewerTab(QWidget):
         self.disp_cache = OrderedDict()
         self.strain_cache = OrderedDict()
         self.bounds_cache = {}  # result -> box around the heart over all phases (fixed axis grid)
+        self.curve_cache = {}  # (result, surface, field, ...) -> averages per frame
         self.mesh_cache = OrderedDict()  # finished surfaces, so scrubbing back over seen phases is quick
 
         self.play_timer = QTimer(self)
         self.play_timer.timeout.connect(self.advance_phase)
-        self.render_timer = QTimer(self)  # debounce while dragging the slider
+        self.render_timer = QTimer(self)  # while dragging the slider: draw at most every 25 ms, newest frame
         self.render_timer.setSingleShot(True)
-        self.render_timer.setInterval(120)
+        self.render_timer.setInterval(25)
         self.render_timer.timeout.connect(lambda: self.render())
+        self.prefetch_timer = QTimer(self)  # builds the frames that are not ready yet while nothing else happens
+        self.prefetch_timer.setSingleShot(True)
+        self.prefetch_timer.timeout.connect(self.prefetch_step)
+        self._prefetch_skip = set()
 
         outer = QHBoxLayout(self)
         if VIEWER_IMPORT_ERROR is not None:
@@ -1117,14 +1808,30 @@ class ViewerTab(QWidget):
         group.setObjectName("orangeBox")  # orange like the other tabs (see APP_STYLE in Main)
         group.setProperty("taskBox", True)  # bold title, normal rows
         layout = QVBoxLayout(group)
+        layout.setSpacing(4)
         group2 = QGroupBox("Display Options")  # second orange box
         group2.setObjectName("orangeBox")
         group2.setProperty("taskBox", True)
         display = QVBoxLayout(group2)
+        display.setSpacing(4)
         group3 = QGroupBox("Export Options")  # third orange box
         group3.setObjectName("orangeBox")
         group3.setProperty("taskBox", True)
         export = QVBoxLayout(group3)
+        export.setSpacing(4)
+
+        def row(text, widget, tip=""):
+            """Label on the left, small control on the right (saves a line per setting)."""
+            line = QHBoxLayout()
+            label = QLabel(text)
+            if tip:
+                label.setToolTip(tip)
+                widget.setToolTip(tip)
+            line.addWidget(label, 1)
+            widget.setMaximumWidth(100)
+            line.addWidget(widget)
+            layout.addLayout(line)
+            return label
 
         def combo(items, label):
             layout.addWidget(QLabel(label))
@@ -1145,14 +1852,16 @@ class ViewerTab(QWidget):
         layout.addWidget(self.result_combo)
         layout.addWidget(QLabel("Surfaces to display:"))
         self.surface_checks = {}
-        for part in SURFACE_PARTS:
+        surface_grid = QGridLayout()
+        layout.addLayout(surface_grid)
+        for position, part in enumerate(SURFACE_PARTS):
             box = QCheckBox(part)
             box.setChecked(part == "LV Wall")
             box.setToolTip(f"Show the {part} surface. Any combination can be on; "
                            f"colour: {PART_COLOUR_NAMES[part]}.")
             box.stateChanged.connect(lambda *_: self.render())
             self.surface_checks[part] = box
-            layout.addWidget(box)
+            surface_grid.addWidget(box, position // 2, position % 2)
         self.geometry_source_combo = combo(
             ["Actual selected phase", "ED reference", "Displacement-deformed ED"],
             "Geometry source:")
@@ -1160,17 +1869,16 @@ class ViewerTab(QWidget):
             ["Uniform", DISTANCE_KEY, *DISPLACEMENT_KEYS.keys(), *STRAIN_KEYS.keys()],
             "Surface colouring:")
 
-        layout.addWidget(QLabel("Deformation scale (deformed ED only):"))
         self.deformation_scale_spin = QDoubleSpinBox()
         self.deformation_scale_spin.setRange(0.0, 5.0)
         self.deformation_scale_spin.setSingleStep(0.1)
         self.deformation_scale_spin.setDecimals(2)
         self.deformation_scale_spin.setValue(1.0)
         self.deformation_scale_spin.setSuffix(" x")
-        self.deformation_scale_spin.setToolTip(
-            "1.0 applies the calculated physical displacement; larger values exaggerate motion.")
         self.deformation_scale_spin.valueChanged.connect(lambda *_: self.render())
-        layout.addWidget(self.deformation_scale_spin)
+        row("Deformation scale (deformed ED):", self.deformation_scale_spin,
+            "1.0 applies the calculated physical displacement; larger values exaggerate motion. "
+            "Only used with the geometry source 'Displacement-deformed ED'.")
 
         self.match_title = QLabel("Match phases by:")
         display.addWidget(self.match_title)
@@ -1194,27 +1902,24 @@ class ViewerTab(QWidget):
         self.phase_slider.valueChanged.connect(self.phase_slider_changed)
         display.addWidget(self.phase_slider)
 
-        layout.addWidget(QLabel("SDF Gaussian smoothing (mm):"))
         self.sdf_spin = QDoubleSpinBox()
         self.sdf_spin.setRange(0.0, 3.0)
         self.sdf_spin.setSingleStep(0.1)
         self.sdf_spin.setDecimals(2)
         self.sdf_spin.setValue(DEFAULT_SDF_SMOOTHING_MM)
-        layout.addWidget(self.sdf_spin)
+        row("SDF Gaussian smoothing (mm):", self.sdf_spin, "Gaussian smoothing of the signed distance field the surface is made from.")
 
-        layout.addWidget(QLabel("Additional mesh smoothing iterations:"))
         self.iteration_spin = QSpinBox()
         self.iteration_spin.setRange(0, 100)
         self.iteration_spin.setValue(DEFAULT_MESH_ITERATIONS)
-        layout.addWidget(self.iteration_spin)
+        row("Extra mesh smoothing steps:", self.iteration_spin, "Additional mesh smoothing iterations.")
 
-        layout.addWidget(QLabel("Mesh relaxation factor:"))
         self.relax_spin = QDoubleSpinBox()
         self.relax_spin.setRange(0.001, 0.2)
         self.relax_spin.setDecimals(3)
         self.relax_spin.setSingleStep(0.005)
         self.relax_spin.setValue(DEFAULT_RELAXATION)
-        layout.addWidget(self.relax_spin)
+        row("Mesh relaxation factor:", self.relax_spin, "How far each smoothing step moves the vertices.")
 
         self.close_ends_check = QCheckBox("Close open ends (flat caps)")
         self.close_ends_check.setChecked(True)
@@ -1236,20 +1941,39 @@ class ViewerTab(QWidget):
         button("Reload data from disk", self.refresh)
         self.export_button = button("Export current mesh", self.export_mesh, export)
         self.play_button = button("Play cardiac cycle", self.toggle_playback, display)
-        button("Reset camera", self.reset_camera, display)
-        button("Colour scale options", self.edit_colour_scale, display)  # or double-click the colour bar
+        self.prefetch_check = QCheckBox("Prepare all frames while idle")
+        self.prefetch_check.setChecked(True)
+        self.prefetch_check.setToolTip(
+            "When nothing is happening, the surfaces of the other frames are built one after the other, "
+            "so that scrolling or playing over them is instant. It stops the moment you move the slider "
+            "or change a setting. Uses some memory (a few MB per frame). The right ventricle is not "
+            "prepared ahead.")
+        self.prefetch_check.stateChanged.connect(
+            lambda *_: self.schedule_prefetch() if self.prefetch_check.isChecked() else self.prefetch_timer.stop())
+        display.addWidget(self.prefetch_check)
+        self.prefetch_label = QLabel("")
+        self.prefetch_label.setStyleSheet("color: #777777;")
+        self.prefetch_label.setWordWrap(True)
+        self.prefetch_label.setVisible(False)          # shown only while it has something to say
+        display.addWidget(self.prefetch_label)
+        camera_row = QHBoxLayout()
+        display.addLayout(camera_row)
+        button("Reset camera", self.reset_camera, camera_row)
+        button("Colour scale options", self.edit_colour_scale, camera_row)  # or double-click the colour bar
 
-        export.addWidget(QLabel("Video frame rate (FPS):"))
+        fps_row = QHBoxLayout()
+        fps_row.addWidget(QLabel("Video frame rate (FPS):"), 1)
         self.fps_spin = QSpinBox()
         self.fps_spin.setRange(1, 60)
         self.fps_spin.setValue(15)
-        export.addWidget(self.fps_spin)
+        self.fps_spin.setMaximumWidth(100)
+        fps_row.addWidget(self.fps_spin)
+        export.addLayout(fps_row)
         self.video_export_button = button("Export cardiac cycle as MP4", self.export_video, export)
         button("View saved video", self.view_saved_video, export)
 
         self.info_label = QLabel("Open this tab after segmenting (and computing displacement).")
         self.info_label.setWordWrap(True)
-        layout.addWidget(self.info_label)
 
         panel = QWidget()  # both orange boxes, one above the other
         panel_layout = QVBoxLayout(panel)
@@ -1259,10 +1983,15 @@ class ViewerTab(QWidget):
         panel_layout.addStretch()
 
         scroll = QScrollArea()
+        self.control_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        scroll.setMinimumWidth(330)
-        scroll.setMaximumWidth(380)
+        try:
+            wide = max(330, int(panel.minimumSizeHint().width() + 2 * scroll.frameWidth() + 24))   # no sideways scrolling
+        except Exception:
+            wide = 330
+        scroll.setMinimumWidth(wide)
+        scroll.setMaximumWidth(max(380, wide + 40))
         outer.addWidget(scroll, 1)
 
         # The OpenGL/VTK widget is created lazily, only when this tab is first shown,
@@ -1328,6 +2057,12 @@ class ViewerTab(QWidget):
         self.kpi_button = QPushButton("Heart KPI Summary")
         self.kpi_button.clicked.connect(lambda *_: self.open_kpi_summary())
         lower_layout.addWidget(self.kpi_button)
+        self.curve_button = QPushButton("Strain and displacement curves")
+        self.curve_button.setToolTip("Average of a field (circumferential, radial or longitudinal strain, "
+                                     "displacement ...) over the whole surface, frame by frame.")
+        self.curve_button.clicked.connect(lambda *_: self.open_curve_dialog())
+        lower_layout.addWidget(self.curve_button)
+        lower_layout.addWidget(self.info_label)      # the settings in words: next to the numbers, not in the control panel
         lower_layout.addStretch()
         self.lower_scroll = QScrollArea()
         self.lower_scroll.setWidgetResizable(True)
@@ -1355,8 +2090,38 @@ class ViewerTab(QWidget):
         for index, html in enumerate(rich):
             self.result_combo.setItemData(index, html, RICH_ROLE)
 
+    def fit_window_to_panel(self):
+        """Make the window tall enough for the whole left control panel (as far as the screen allows), so
+        nothing has to be scrolled to. Done once, when the tab is first shown; not for a maximised window."""
+        try:
+            window, scroll = self.window(), self.control_scroll
+            if window.isMaximized() or window.isFullScreen():
+                return
+            wide = scroll.widget().minimumSizeHint().width() + 2 * scroll.frameWidth() + 24
+            if wide > scroll.minimumWidth():          # the panel is wider than its frame: widen the frame
+                scroll.setMinimumWidth(wide)
+                scroll.setMaximumWidth(max(scroll.maximumWidth(), wide + 40))
+            need = scroll.widget().sizeHint().height() + 2 * scroll.frameWidth()
+            missing = need - scroll.viewport().height()
+            if missing <= 0:
+                return
+            screen = QApplication.primaryScreen()
+            area = screen.availableGeometry() if screen is not None else None
+            height = window.height() + missing + 4
+            if area is not None:
+                height = min(height, area.height())
+            if height > window.height():
+                window.resize(window.width(), height)
+                if area is not None and window.y() + height > area.bottom():   # keep the bottom on the screen
+                    window.move(window.x(), max(area.top(), area.bottom() - height))
+        except Exception:  # noqa: BLE001 - only a convenience
+            pass
+
     def showEvent(self, event):
         super().showEvent(event)
+        if not getattr(self, "_fitted", False):
+            self._fitted = True
+            QTimer.singleShot(300, self.fit_window_to_panel)    # after the layout has settled
         if (VIEWER_IMPORT_ERROR is None and not self._initialised
                 and not self._plotter_failed):
             QTimer.singleShot(50, self.create_plotter)  # let the tab paint first
@@ -1406,6 +2171,94 @@ class ViewerTab(QWidget):
     def _folder(self, result):
         return self.ctx.result_dir(result)
 
+    def displacement_status(self, result):
+        """{'exists', 'method', 'wall'} of one result: whether every frame has a displacement file, which
+        Displacement method made it (stored in the file) and whether the segmentation has a wall."""
+        cache = self.__dict__.setdefault("status_cache", {})
+        if result in cache:
+            return cache[result]
+        status = {"exists": False, "method": None, "wall": True}
+        folder, phases = Path(self._folder(result)), list(self.phases_by_result.get(result) or [])
+        try:
+            for filename in (DISPLACEMENT_FILENAME, RV_DISPLACEMENT_FILENAME):
+                paths = [folder / f"Phase_{p:02d}" / filename for p in phases]
+                if paths and all(p.is_file() for p in paths):
+                    status["exists"] = True
+                    with np.load(paths[-1], allow_pickle=False) as d:
+                        status["method"] = str(d["register_on"]) if "register_on" in d else "image"
+                    break
+            if status["exists"] and self._reference(result) in phases:
+                status["wall"] = bool(self._phase(result, self._reference(result))["myocardium"].any())
+        except Exception:  # noqa: BLE001 - when in doubt keep everything available
+            pass
+        cache[result] = status
+        return status
+
+    def quantity_reasons(self):
+        """{menu text: None or the reason} for the shown results together: a quantity is available only
+        when every shown result offers it."""
+        reasons = {name: None for name in FIELD_KEYS}
+        for result in self.active_results():
+            for name, why in field_reasons(self.displacement_status(result)).items():
+                if why and not reasons[name]:
+                    reasons[name] = (f"{slot_name(self.ctx, result)}: " if len(self.active_results()) > 1 else "") + why
+        return reasons
+
+    @staticmethod
+    def set_choices(box, reasons, prefer=None):
+        """Grey out the entries of a combo box that have a reason; the reason is their tooltip. When the
+        chosen entry becomes unavailable the first available one is chosen."""
+        model = box.model()
+        for i in range(box.count()):
+            why = reasons.get(box.itemText(i))
+            model.item(i).setEnabled(not why)
+            box.setItemData(i, why or "", Qt.ToolTipRole)
+        changed = False
+        if reasons.get(box.currentText()):
+            order = sorted(range(box.count()), key=lambda i: box.itemText(i) != prefer)   # the preferred one first
+            for i in order:
+                if not reasons.get(box.itemText(i)):
+                    box.blockSignals(True)       # the caller draws / renders afterwards
+                    box.setCurrentIndex(i)
+                    box.blockSignals(False)
+                    changed = True
+                    break
+        return changed
+
+    def update_availability(self):
+        """Grey out what the computed displacement cannot give: the strain / displacement colourings, the
+        deformed-ED geometry and the curve button."""
+        if not hasattr(self, "colouring_combo"):
+            return
+        try:
+            self._update_availability()
+            self._availability_error = ""
+        except Exception as error:  # noqa: BLE001 - this only greys out choices: it must never stop the viewer
+            self._availability_error = str(error)
+
+    def _update_availability(self):
+        reasons = self.quantity_reasons()
+        colour_reasons = dict(reasons)
+        if len(self.active_results()) < 2:
+            colour_reasons[DISTANCE_KEY] = ("The distance between results needs two results: choose "
+                                            "'A and B side by side' or 'A and B overlaid'.")
+        elif not same_patient(self.ctx):
+            colour_reasons[DISTANCE_KEY] = ("The distance compares two segmentations of the SAME patient "
+                                            "(A and B are different patients).")
+        self.set_choices(self.colouring_combo, colour_reasons)
+        every_result_has_fields = all(self.displacement_status(r)["exists"] for r in self.active_results())
+        deform = {"Displacement-deformed ED": None if every_result_has_fields else NO_DISPLACEMENT_REASON}
+        self.set_choices(self.geometry_source_combo, deform)
+        usable = [n for n in STRAIN_KEYS if not reasons[n]]
+        self.curve_button.setEnabled(bool(usable))
+        self.curve_button.setToolTip(
+            "Average of a field (circumferential, radial or longitudinal strain, displacement ...) over the "
+            "whole surface, frame by frame." if usable else
+            next((why for why in reasons.values() if why), NO_DISPLACEMENT_REASON))
+        dialog = getattr(self, "curve_dialog", None)
+        if dialog is not None and self.set_choices(dialog.field_combo, reasons, prefer="Circumferential strain"):
+            dialog.data = {}                      # the quantity changed: draw it again when shown
+
     def _reference(self, result):
         """ED phase of one result (stored by Displacement, else detected from the cavity volumes)."""
         if result not in self.references:
@@ -1440,9 +2293,30 @@ class ViewerTab(QWidget):
         return self.matcher.partner(self.match_combo.currentData(), phase,
                                     self.phases_by_result["A"], self.phases_by_result["B"])
 
+    phase_limit = 6              # frames of segmentation data kept (raised once the size of one frame is known)
+    PHASE_CACHE_BUDGET = 300e6   # bytes of segmentation data kept in memory (all frames of one result if they fit)
+
+    def _load_phase_shared(self, result, phase):
+        """load_phase, with the coordinate grids shared between the frames of a result (they are the same
+        in every frame), and the number of frames kept in memory worked out from the size of one."""
+        data = load_phase(self._folder(result), phase)
+        reference = self.__dict__.setdefault("_grid_ref", {}).get(result)
+        if reference is None:
+            self._grid_ref[result] = {n: data[n] for n in "xyz" if n in data}
+        else:
+            for name, grid in reference.items():
+                if name in data and data[name].shape == grid.shape and np.array_equal(data[name], grid):
+                    data[name] = grid
+        size = sum(a.nbytes for k, a in data.items() if isinstance(a, np.ndarray) and k not in "xyz")
+        rv = data.get("rv")
+        if isinstance(rv, dict):
+            size += sum(a.nbytes for a in rv.values() if isinstance(a, np.ndarray))
+        self.phase_limit = int(min(200, max(6, self.PHASE_CACHE_BUDGET // max(size, 1))))
+        return data
+
     def _phase(self, result, phase):
         return cached(self.phase_cache, (result, phase),
-                      lambda: load_phase(self._folder(result), phase), 6)
+                      lambda: self._load_phase_shared(result, phase), getattr(self, "phase_limit", 6))
 
     def _displacement(self, result, phase, inverse, structure="lv"):
         return cached(self.disp_cache, (result, phase, inverse, structure),
@@ -1602,7 +2476,7 @@ class ViewerTab(QWidget):
         self.phase_slider.setRange(0, len(self.phases) - 1)
         self.phase_slider.setValue(self.phases.index(start))
         self.phase_slider.blockSignals(False)
-        self.phase_label.setText(f"Phase {start:02d}")
+        self.phase_label.setText(self.phase_text(start))
         return True
 
     def available_parts(self, phase_value=None):
@@ -1655,6 +2529,9 @@ class ViewerTab(QWidget):
         self.play_button.setText("Play cardiac cycle")
         for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache):
             cache.clear()
+        self._grid_ref = {}
+        self._prefetch_skip = set()
+        self.curve_cache = {}
         self.matcher.clear()
         self.volume_cache = {}
         self.bounds_cache = {}
@@ -1665,9 +2542,13 @@ class ViewerTab(QWidget):
             folder = Path(self._folder(result))
             self.phases_by_result[result] = list_phases(folder) if folder.is_dir() else []
         self.first_render = True
+        self.status_cache = {}
         if self.compute_phases(wanted):
+            self.update_availability()
             self.choose_surfaces()
             self.render()
+        else:
+            self.update_availability()
 
     def result_mode_changed(self, *_):
         if self.plotter is None or not self._initialised:
@@ -1675,6 +2556,7 @@ class ViewerTab(QWidget):
         current = self.phases[self.phase_slider.value()] if self.phases else DEFAULT_PHASE
         self.first_render = True
         if self.compute_phases(current):
+            self.update_availability()
             self.choose_surfaces()
             self.render()
 
@@ -1682,11 +2564,20 @@ class ViewerTab(QWidget):
     # RENDER
     # --------------------------------------------------------
 
+    def phase_text(self, phase):
+        """Same wording as the 2D Viewer: the phase number, then the frame count (k/N)."""
+        try:
+            return f"Phase {phase:02d}  ({self.phases.index(phase) + 1}/{len(self.phases)})"
+        except ValueError:
+            return f"Phase {phase:02d}"
+
     def phase_slider_changed(self, _value):
         if self.phases:
-            self.phase_label.setText(f"Phase {self.current_phase:02d}")
+            self.phase_label.setText(self.phase_text(self.current_phase))
             self._sync_ef_slider()
-            self.render_timer.start()
+            self.prefetch_timer.stop()
+            if not self.render_timer.isActive():   # not restarted by every move: the picture keeps up with the slider
+                self.render_timer.start()
 
     # --- ejection-fraction plot ---
     def _sync_ef_slider(self):
@@ -1778,6 +2669,181 @@ class ViewerTab(QWidget):
             note += "\n" + "\n".join(problems)
         dialog.show_values(names, values, note)
 
+    # --------------------------------------------------------
+    # CURVES OF A FIELD AVERAGED OVER A SURFACE
+    # --------------------------------------------------------
+
+    def surface_curve(self, result, part, key, progress=True, exclude_caps=True):
+        """Average of one field over a surface in every frame of a result.
+
+        The surface is the ED surface (so every frame averages the same material points); the field
+        of each frame is read at its vertices. Returns {'frames', 'mean', 'sd', 'median'}. Slow the
+        first time (strain of every frame), remembered afterwards until the folders are rescanned."""
+        phases = list(self.phases_by_result.get(result) or [])
+        reference = self._reference(result)
+        cache_key = (result, part, key, self.sdf_spin.value(), self.iteration_spin.value(),
+                     self.relax_spin.value(), self.close_ends_check.isChecked(), reference, bool(exclude_caps))
+        if cache_key in self.curve_cache:
+            return self.curve_cache[cache_key]
+        if reference not in phases or len(phases) < 2:
+            raise ValueError("needs a result with an end-diastolic frame and at least two frames")
+        data = self._phase(result, reference)
+        mask = self.select_mask(data, part)
+        if not mask.any():
+            raise ValueError(f"no {part} in the ED frame")
+        mesh, _ = reconstruct_sdf_mesh(
+            mask=mask, x=data["x"], y=data["y"], z=data["z"], smoothing_mm=self.sdf_spin.value(),
+            mesh_iterations=self.iteration_spin.value(), relaxation=self.relax_spin.value(),
+            close_ends=self.close_ends_check.isChecked())
+        basis = local_basis(mesh.points, data) if key in COMPONENT_KEYS.values() else None
+        weights, dropped = vertex_areas(mesh), 0
+        if exclude_caps:
+            grid = [np.asarray(data[name], dtype=np.float64) for name in "xyz"]
+            if grid[0].shape[0] > 1:
+                axis = np.array([g[1, 0, 0] - g[0, 0, 0] for g in grid])
+                if np.linalg.norm(axis) > 1e-9:
+                    weights, dropped = lateral_weights(mesh, axis, float(np.linalg.norm(axis)))
+        dialog = None
+        if progress and QApplication.instance() is not None:
+            dialog = QProgressDialog(f"Averaging {part} over {len(phases)} frames...", "Cancel", 0, len(phases), self)
+            dialog.setWindowModality(Qt.WindowModal)
+            dialog.setMinimumDuration(0)
+        out = {"frames": [], "mean": [], "sd": [], "median": [],
+               "vertices": int(len(weights)), "dropped": dropped}
+        normal_strain = key in STRAIN_KEYS.values() and key != "Strain_Volumetric_pct"
+        if normal_strain:   # the same curve as engineering strain (L / L_ED - 1), converted point by point
+            out.update(mean_eng=[], sd_eng=[], median_eng=[])
+        try:
+            for n, phase in enumerate(phases):
+                if dialog is not None:
+                    dialog.setValue(n)
+                    QApplication.processEvents()
+                    if dialog.wasCanceled():
+                        raise Cancelled()
+                values = self._surface_field(result, phase, reference, mesh, key, basis)
+                mean, sd, median = surface_statistics(values, weights)
+                out["frames"].append(int(phase)); out["mean"].append(mean)
+                out["sd"].append(sd); out["median"].append(median)
+                if normal_strain:
+                    stretch = np.sqrt(np.clip(1.0 + 2.0 * np.asarray(values, dtype=np.float64) / 100.0, 0.0, None))
+                    mean, sd, median = surface_statistics((stretch - 1.0) * 100.0, weights)
+                    out["mean_eng"].append(mean); out["sd_eng"].append(sd); out["median_eng"].append(median)
+        finally:
+            if dialog is not None:
+                dialog.setValue(len(phases))
+        self.curve_cache[cache_key] = out
+        return out
+
+    def outline_curve(self, result):
+        """Circumferential strain of the cavity from the outline length in every slice (no registration).
+        Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
+        phases = list(self.phases_by_result.get(result) or [])
+        reference = self._reference(result)
+        key = ("outline", result, reference)
+        if key in self.curve_cache:
+            return self.curve_cache[key]
+        if reference not in phases or len(phases) < 2:
+            raise ValueError("needs a result with an end-diastolic frame and at least two frames")
+        lengths = []
+        for phase in phases:
+            data = self._phase(result, phase)
+            inner, x, y, z = data["inner"], data["x"], data["y"], data["z"]
+            row = []
+            for k in range(inner.shape[0]):
+                if not inner[k].any():
+                    row.append(0.0)
+                    continue
+                step_col = np.array([g[k, 0, 1] - g[k, 0, 0] for g in (x, y, z)]) if inner.shape[2] > 1 else np.zeros(3)
+                step_row = np.array([g[k, 1, 0] - g[k, 0, 0] for g in (x, y, z)]) if inner.shape[1] > 1 else np.zeros(3)
+                row.append(mask_perimeter(inner[k], float(np.linalg.norm(step_row)), float(np.linalg.norm(step_col))))
+            lengths.append(row)
+        result_dict = outline_strain(lengths, phases.index(reference))
+        result_dict["frames"] = [int(p) for p in phases]
+        self.curve_cache[key] = result_dict
+        return result_dict
+
+    def has_wall(self, result):
+        """True when the segmentation of this result has a wall (myocardium) at its ED frame."""
+        try:
+            return bool(self._phase(result, self._reference(result))["myocardium"].any())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def wall_curve(self, result):
+        """Radial strain (wall thickening) from the outlines alone (no registration). In every slice the wall
+        thickness is the wall area divided by the mean length of the outer and the cavity outline; it is
+        compared with the thickness at ED. Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
+        phases = list(self.phases_by_result.get(result) or [])
+        reference = self._reference(result)
+        key = ("wall", result, reference)
+        if key in self.curve_cache:
+            return self.curve_cache[key]
+        if reference not in phases or len(phases) < 2:
+            raise ValueError("needs a result with an end-diastolic frame and at least two frames")
+        if not self.has_wall(result):
+            raise ValueError("this result has no wall (cavity-only segmentation)")
+        thickness, areas = [], []
+        for phase in phases:
+            data = self._phase(result, phase)
+            outer, inner, x, y, z = data["outer"], data["inner"], data["x"], data["y"], data["z"]
+            t_row, a_row = [], []
+            for k in range(outer.shape[0]):
+                step_col = np.array([g[k, 0, 1] - g[k, 0, 0] for g in (x, y, z)]) if outer.shape[2] > 1 else np.zeros(3)
+                step_row = np.array([g[k, 1, 0] - g[k, 0, 0] for g in (x, y, z)]) if outer.shape[1] > 1 else np.zeros(3)
+                row_mm, col_mm = float(np.linalg.norm(step_row)), float(np.linalg.norm(step_col))
+                wall = outer[k] & ~inner[k]
+                if not inner[k].any() or not wall.any():
+                    t_row.append(0.0); a_row.append(0.0)
+                    continue
+                area = float(wall.sum()) * row_mm * col_mm
+                mean_length = 0.5 * (mask_perimeter(outer[k], row_mm, col_mm) + mask_perimeter(inner[k], row_mm, col_mm))
+                t_row.append(area / mean_length if mean_length > 0 else 0.0)
+                a_row.append(area)
+            thickness.append(t_row); areas.append(a_row)
+        out = thickness_strain(thickness, areas, phases.index(reference))
+        out["frames"] = [int(p) for p in phases]
+        self.curve_cache[key] = out
+        return out
+
+    def _surface_field(self, result, phase, reference, mesh, key, basis=None):
+        """The field `key` of one frame at the vertices of the ED surface (0 at ED itself)."""
+        if phase == reference:
+            return np.zeros(len(mesh.points))
+        forward = self._displacement(result, phase, False)
+        if key in STRAIN_KEYS.values():
+            fields = self._strain_fields(result, phase)
+            return sample_scalar_field_at_points(mesh.points, fields[key], forward)
+        vectors, _ = sample_displacement_on_mesh(mesh, forward)
+        if key == "Displacement_RadialPct":
+            return 100.0 * np.sum(vectors * basis[0], axis=1) / np.maximum(basis[3], 1.0)
+        if key in COMPONENT_KEYS.values():
+            direction = basis[("Displacement_Radial_mm", "Displacement_Axial_mm",
+                               "Displacement_Circumferential_mm").index(key)]
+            return np.sum(vectors * direction, axis=1)
+        if key == "Displacement_Magnitude_mm":
+            return np.linalg.norm(vectors, axis=1)
+        return vectors[:, "XYZ".index(key.split("_")[1])]
+
+    def open_curve_dialog(self):
+        if not self.phases:
+            QMessageBox.information(self, APP_NAME, "There are no phases to plot yet.")
+            return
+        if getattr(self, "curve_dialog", None) is None:
+            self.curve_dialog = SurfaceCurveDialog(self)
+        self.curve_dialog.prepare()
+        self.curve_dialog.show()
+        self.curve_dialog.raise_()
+        self.curve_dialog.activateWindow()
+        if not self.curve_dialog.data:
+            self.curve_dialog.draw()
+
+    def update_curve_cursors(self, shown=None):
+        dialog = getattr(self, "curve_dialog", None)
+        if dialog is None or not dialog.data or not self.phases:
+            return
+        phase = self.current_phase
+        dialog.plot.set_cursors({k: self._phase_of(curve_result(k), phase) for k in dialog.data})
+
     def open_kpi_summary(self):
         self.refresh_kpis()
         self.kpi_dialog.show()
@@ -1826,6 +2892,13 @@ class ViewerTab(QWidget):
         """The ticked surfaces, in a fixed order."""
         return [part for part in SURFACE_PARTS if self.surface_checks[part].isChecked()]
 
+    def lv_slice_text(self, phase_data, part):
+        """Slices holding this surface, plus the slices holding any LV segmentation (wall or cavity)
+        when that is more: the 2D Viewer counts slices that way."""
+        text = slice_text(self.select_mask(phase_data, part))
+        anywhere = slice_text(np.asarray(phase_data["outer"], bool) | np.asarray(phase_data["inner"], bool))
+        return text if anywhere.split(" of ")[0] == text.split(" of ")[0] else f"{text} (LV: {anywhere.split(' of ')[0]})"
+
     def select_mask(self, phase_data, selection="LV Wall"):
         if selection == "LV Wall":
             return phase_data["myocardium"]
@@ -1833,7 +2906,13 @@ class ViewerTab(QWidget):
             return phase_data["inner"]
         return phase_data["outer"]
 
-    MESH_CACHE_LIMIT = 150  # finished surfaces kept (about 3 results x 50 phases)
+    MESH_CACHE_LIMIT = 300  # finished surfaces kept (2 results x 2 surfaces x 50 phases = 200)
+
+    def _surface_key(self, result, phase, geometry_source, colouring, part):
+        return (result, phase, geometry_source, colouring, part,
+                self.sdf_spin.value(), self.iteration_spin.value(), self.relax_spin.value(),
+                self.close_ends_check.isChecked(),
+                self.deformation_scale_spin.value() if geometry_source == "Displacement-deformed ED" else None)
 
     def _build_surface(self, result, phase, geometry_source, colouring, part="LV Wall"):
         """Mesh of one result for the selected phase, with displacement/strain scalars.
@@ -1841,10 +2920,7 @@ class ViewerTab(QWidget):
         Finished surfaces are remembered (keyed by everything that shapes them), so going back to
         a phase that was already shown does not mesh it again. The caller gets a copy, because it
         moves and colours the mesh afterwards."""
-        key = (result, phase, geometry_source, colouring, part,
-               self.sdf_spin.value(), self.iteration_spin.value(), self.relax_spin.value(),
-               self.close_ends_check.isChecked(),
-               self.deformation_scale_spin.value() if geometry_source == "Displacement-deformed ED" else None)
+        key = self._surface_key(result, phase, geometry_source, colouring, part)
         hit = self.mesh_cache.get(key)
         if hit is None:
             hit = self._build_surface_uncached(result, phase, geometry_source, colouring, part)
@@ -2162,7 +3238,7 @@ class ViewerTab(QWidget):
                 self.surface_actors[key] = actor
                 self.rv_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
                                      f"{shown[result]:02d}", f"{self._rv_reference(result):02d}",
-                                     f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
+                                     slice_text(mask), f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
         return lines
 
     def _rv_vectors(self, result, shown_phase, geometry_source, mesh):
@@ -2234,6 +3310,11 @@ class ViewerTab(QWidget):
             print("Grid not fitted:", error)
 
     HEAD_TIPS = {
+        "Slices": "Short-axis slices that contain this surface in the phase it is drawn from, out of all "
+                  "slices in the stack. Slices without it (for example the apex or base at end-systole) "
+                  "do not contribute to the surface or to the numbers calculated from it. For an LV "
+                  "surface, '(LV: n)' is added when n slices hold any left-ventricle segmentation (wall "
+                  "or cavity), which is the count the 2D Viewer gives.",
         "Mean (mm)": "Average distance between the two surfaces.",
         "95th percentile (mm)": "95% of the surface points are closer than this; the worst 5% are ignored.",
         "Max (mm)": "The single largest distance between the two surfaces.",
@@ -2404,22 +3485,14 @@ class ViewerTab(QWidget):
                     bits.append(f"RV {self._rv_reference(r):02d}")
                 return f"{r}: " + ", ".join(bits) if bits else ""
             references = "; ".join(t for t in map(ed_text, results) if t) or "none"
-            pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)"
-                    if len(results) == 2 and shown["A"] != shown["B"] else f"Phase {phase:02d}")
+            pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)  ({self.phase_slider.value() + 1}/{len(self.phases)})"
+                    if len(results) == 2 and shown["A"] != shown["B"] else self.phase_text(phase))
             self.phase_label.setText(pair)
-            anatomical = colouring in {"Radial strain", "Circumferential strain",
+            anatomical = colouring in {RADIAL_STRAIN_NAME, "Circumferential strain",
                                        "Longitudinal strain"}
             strain_mode = colouring in STRAIN_KEYS
             names = {r: slot_name(self.ctx, r) for r in results}
-            lines = [f"Open ends: {'closed with flat caps' if self.close_ends_check.isChecked() else 'left open'}",
-                     f"Display: {RESULT_MODES[mode][0]}",
-                     f"Geometry source: {geometry_source}",
-                     "Surfaces: " + (", ".join(parts) if parts else "none ticked"),
-                     f"Colouring: {colouring}"]
-            if strain_mode:
-                lines.append("Strain measure: Green-Lagrange; " + (
-                    "anatomical components use ED LV centreline" if anatomical
-                    else "components use patient axes"))
+            lines = []      # only notices; the routine settings are no longer listed
             info_rows = []
             if not parts:
                 lines.append("No surface is ticked: tick LV Wall, LV Cavity, RV Wall or RV Cavity.")
@@ -2433,12 +3506,11 @@ class ViewerTab(QWidget):
                 first = surfaces[(result, lv_parts[0])]
                 stray_voxels = int(np.sum(self._phase(result, first["geometry_phase"])["stray"]))
                 name = slot_name(self.ctx, result)
-                lines.append(f"{name}: voxel spacing (mm) "
-                             f"{tuple(round(v, 3) for v in first['spacing'])}")
                 for part in lv_parts:
                     surface = surfaces[(result, part)]
                     info_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
                                       f"{shown[result]:02d}", f"{surface['reference']:02d}",
+                                      self.lv_slice_text(self._phase(result, surface["geometry_phase"]), part),
                                       f"{surface['mesh'].n_points:,}", f"{surface['mesh'].n_cells:,}",
                                       f"{stray_voxels:,} voxels" if stray_voxels else "none"))
             if len(results) == 2:
@@ -2452,7 +3524,6 @@ class ViewerTab(QWidget):
                                              + (" (LV centres placed on top of each other; "
                                                 "different patients)." if different else ".")
                               }.get(mode, ""))
-                lines.append("Phases matched by: " + self.match_combo.currentText())
             if no_wall:
                 lines.append("No LV wall surface: " + ", ".join(slot_name(self.ctx, r) for r in no_wall)
                              + " has no myocardium (cavity-only model, e.g. Rule-Based). Showing the "
@@ -2466,12 +3537,17 @@ class ViewerTab(QWidget):
             self.distance_rows = distance_rows
             self.show_info_tables()
             self.update_ef_plot(lv_capable, shown)
+            dialog = getattr(self, "curve_dialog", None)
+            if dialog is not None and dialog.isVisible() and dialog.follow_surface():
+                dialog.draw()                     # the surface shown in 3D changed: follow it
+            self.update_curve_cursors()
             if getattr(self, "kpi_dialog", None) is not None and self.kpi_dialog.isVisible():
                 self.refresh_kpis()
             if not lv_capable:
                 self.ef_label.setText("Ejection fraction needs a left-ventricle result.")
                 self.ef_label.setVisible(True)
             success = True
+            self.schedule_prefetch()
 
         except Exception as error:  # noqa: BLE001
             self._last_error = str(error)
@@ -2517,6 +3593,63 @@ class ViewerTab(QWidget):
             self.play_timer.start(150)
             self.playing = True
             self.play_button.setText("Stop playback")
+
+    def schedule_prefetch(self):
+        box = getattr(self, "prefetch_check", None)
+        if box is not None and box.isChecked() and not self.playing and self.plotter is not None and self.phases:
+            self.prefetch_timer.start(700)          # after the picture has been quiet for a moment
+
+    def prefetch_plan(self):
+        """Surfaces of the frames that are not in the mesh cache yet, with the frames nearest to the one shown first.
+        Returns (missing, frames ready, frames)."""
+        results = self.active_results()
+        geometry_source = self.geometry_source_combo.currentText()
+        colouring = self.colouring_combo.currentText()
+        parts = [p for p in self.selected_surfaces() if p.startswith("LV")]
+        here = self.phase_slider.value()
+        order = sorted(range(len(self.phases)), key=lambda i: (abs(i - here), i))
+        missing, ready = [], 0
+        for i in order:
+            complete = True
+            for result in results:
+                shown = self._phase_of(result, self.phases[i])
+                for part in parts:
+                    key = self._surface_key(result, shown, geometry_source, colouring, part)
+                    if key not in self.mesh_cache and key not in self._prefetch_skip:
+                        missing.append((key, result, shown, part))
+                        complete = False
+            ready += complete
+        return missing, ready, len(self.phases)
+
+    def _prefetch_text(self, text):
+        label = getattr(self, "prefetch_label", None)
+        if label is not None:
+            label.setText(text)
+            if hasattr(label, "setVisible"):
+                label.setVisible(bool(text))
+
+    def prefetch_step(self):
+        """Build one missing surface, then come back: scrolling over frames that are ready is instant."""
+        if self.playing or self.render_timer.isActive() or self.plotter is None:
+            return
+        try:
+            missing, ready, total = self.prefetch_plan()
+            if not missing:
+                self._prefetch_text(f"All {total} frames are ready.")
+                return
+            if len(self.mesh_cache) + 1 > self.MESH_CACHE_LIMIT:
+                self._prefetch_text(f"{ready} of {total} frames ready (memory limit for ready frames reached).")
+                return
+            key, result, shown, part = missing[0]
+            self._prefetch_text(f"Preparing frames: {ready} of {total} ready ...")
+            try:
+                self._build_surface(result, shown, self.geometry_source_combo.currentText(),
+                                    self.colouring_combo.currentText(), part)
+            except Exception:  # noqa: BLE001 - e.g. no wall in this frame: leave it to render(), which says why
+                self._prefetch_skip.add(key)
+            self.prefetch_timer.start(10)
+        except Exception as error:  # noqa: BLE001 - this only prepares: it must never get in the way
+            self._prefetch_text(f"Preparing frames stopped: {error}")
 
     def advance_phase(self):
         if not self.phases:

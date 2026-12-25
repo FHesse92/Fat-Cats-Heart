@@ -1405,7 +1405,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
-        self.resize(1500, 950)
+        screen = QApplication.primaryScreen()       # as large as the screen allows, so the control panels fit
+        if screen is not None:
+            area = screen.availableGeometry()
+            self.resize(min(1600, area.width()), min(1060, area.height()))
+        else:
+            self.resize(1500, 950)
 
         self.ctx = Context()
         self.tabs = QTabWidget()
