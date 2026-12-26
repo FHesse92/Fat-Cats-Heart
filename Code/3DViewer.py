@@ -1199,6 +1199,139 @@ class ColourScaleDialog(QDialog):
         return self.bar_width.value() / 100.0, self.bar_height.value() / 100.0
 
 
+def fill_slice_gaps(mask, gap):
+    """Close holes of up to `gap` slices in a stack: a voxel that is empty in a slice but filled in the slices
+    above and below (within reach) becomes filled. Short-axis stacks have 8 mm slices 10 mm apart, and a slice where
+    the wall was missed or drawn thin leaves a slit in the surface. Nothing already filled is ever removed."""
+    mask = np.asarray(mask, dtype=bool)
+    if gap < 1 or mask.shape[0] < 3:
+        return mask
+    reach = (int(gap) + 1) // 2
+    from scipy.ndimage import binary_closing
+    padded = np.pad(mask, ((reach, reach), (0, 0), (0, 0)))
+    closed = binary_closing(padded, structure=np.ones((2 * reach + 1, 1, 1), bool))
+    return closed[reach:-reach] | mask
+
+
+def refine_by_outline(phase_data, shift, use, rounds=6, max_extra_mm=8.0):
+    """Second stage of slice_alignment: each slice (heart outline = wall + cavity) is moved a little further so that
+    its outline lies on the average outline of the two slices next to it. This catches what the cavity centres
+    miss (the wall outline itself, a slice that is off but whose centre happens to be near the curve). The extra
+    move is limited, and its overall trend along the stack is removed so the heart's own tilt stays."""
+    from scipy.ndimage import shift as nd_shift
+    mask = (np.asarray(phase_data["inner"], dtype=bool) | np.asarray(phase_data["outer"], dtype=bool)).astype(np.float32)
+    x, y, z = (np.asarray(phase_data[name], dtype=np.float64) for name in "xyz")
+    n_slices, n_rows, n_cols = mask.shape
+    mid = (slice(None), n_rows // 2, n_cols // 2)
+    e_row = np.stack([a[:, min(n_rows // 2 + 1, n_rows - 1), n_cols // 2] - a[:, n_rows // 2, n_cols // 2] for a in (x, y, z)], axis=1)
+    e_col = np.stack([a[:, n_rows // 2, min(n_cols // 2 + 1, n_cols - 1)] - a[:, n_rows // 2, n_cols // 2] for a in (x, y, z)], axis=1)
+    basis = np.stack([e_row[use].mean(axis=0), e_col[use].mean(axis=0)], axis=1)   # (3, 2): mm per pixel step
+    if np.linalg.matrix_rank(basis) < 2:
+        return shift
+    pixel_mm = float(np.mean(np.linalg.norm(basis, axis=0)))
+    to_pixels = np.linalg.pinv(basis)                         # 3 -> (rows, cols)
+    start = shift @ to_pixels.T                               # (slices, 2) pixels, from the first stage
+    move = start.copy()
+    limit = max_extra_mm / max(pixel_mm, 1e-6)
+    has = mask.reshape(n_slices, -1).sum(axis=1) >= 30
+    for _ in range(rounds):
+        for k in use:
+            neighbours = [j for j in (k - 1, k + 1) if 0 <= j < n_slices and has[j]]
+            if not neighbours:
+                continue
+            reference = np.mean([nd_shift(mask[j], move[j], order=1, mode="constant") for j in neighbours], axis=0)
+            spectrum = np.fft.rfft2(reference) * np.conj(np.fft.rfft2(mask[k]))
+            corr = np.fft.fftshift(np.fft.irfft2(spectrum, s=mask[k].shape))
+            peak = np.unravel_index(np.argmax(corr), corr.shape)
+            sub = []
+            for axis in range(2):                              # sub-pixel position of the peak (parabola)
+                p = list(peak)
+                lo, hi = list(p), list(p)
+                lo[axis] = max(p[axis] - 1, 0)
+                hi[axis] = min(p[axis] + 1, corr.shape[axis] - 1)
+                a, b, c = corr[tuple(lo)], corr[tuple(p)], corr[tuple(hi)]
+                denominator = a - 2 * b + c
+                sub.append(float(peak[axis] - corr.shape[axis] // 2) + (0.5 * (a - c) / denominator if abs(denominator) > 1e-9 else 0.0))
+            wanted = np.array(sub)                             # where the slice has to go to match the neighbours
+            move[k] = np.clip(0.5 * move[k] + 0.5 * wanted, start[k] - limit, start[k] + limit)
+    extra = move - start                                      # what stage 2 added
+    t = shift_offset = np.asarray(phase_data.get("_offset", np.arange(n_slices)), dtype=np.float64)
+    design = np.vander((t[use] - t[use].mean()) / max(float(np.ptp(t[use])), 1e-9), 2)
+    for column in range(2):                                   # remove the trend: keep the heart's own tilt
+        coef, *_ = np.linalg.lstsq(design, extra[use, column], rcond=None)
+        extra[:, column] -= np.vander((t - t[use].mean()) / max(float(np.ptp(t[use])), 1e-9), 2) @ coef
+    for column in range(2):
+        extra[:, column] = np.interp(t, t[use], extra[use, column])
+    return shift + extra @ basis.T
+
+
+def slice_alignment(phase_data, min_voxels=30):
+    """Offsets between the slices of a short-axis stack (each slice is a separate breath-hold, so the heart sits
+    a little differently in every slice), from the cavity centres of one phase (the ED phase).
+    A smooth, gently curved line (the long axis) is fitted through the cavity centres of all slices (robust to a
+    slice that is off, weighted by cavity size); every slice is then moved IN ITS PLANE onto that line.
+    Returns None when there are too few slices with a cavity, else a dict with
+      'offset' (slice,): position of every slice along the through-plane axis (mm, relative to the first),
+      'shift' (slice, 3): the move of every slice in patient mm (slices without a cavity: from their neighbours),
+      'origin' (3,): position of the first slice, 'normal' (3,): through-plane direction,
+      'largest_mm', 'mean_mm': size of the shifts."""
+    inner = np.asarray(phase_data["inner"], dtype=bool)
+    x, y, z = (np.asarray(phase_data[name], dtype=np.float64) for name in "xyz")
+    n_slices = inner.shape[0]
+    if n_slices < 3:
+        return None
+    centre_row, centre_col = inner.shape[1] // 2, inner.shape[2] // 2
+    plane = np.stack([x[:, centre_row, centre_col], y[:, centre_row, centre_col], z[:, centre_row, centre_col]], axis=1)
+    normal = plane[-1] - plane[0]
+    if np.linalg.norm(normal) < 1e-9:
+        return None
+    normal = normal / np.linalg.norm(normal)
+    offset = (plane - plane[0]) @ normal
+    counts = inner.reshape(n_slices, -1).sum(axis=1)
+    use = np.nonzero(counts >= min_voxels)[0]
+    if len(use) < 3:
+        return None
+    centres = np.zeros((n_slices, 3))
+    for k in use:
+        m = inner[k]
+        centres[k] = [x[k][m].mean(), y[k][m].mean(), z[k][m].mean()]
+    t_use = offset[use]
+    pts = centres[use]
+    degree = 2 if len(use) >= 6 else 1                       # a gently curved axis; a line when there are few slices
+    base_weight = np.sqrt(counts[use].astype(np.float64))
+    weight = base_weight.copy()
+    tn = (t_use - t_use.mean()) / max(float(np.ptp(t_use)), 1e-9)
+    design = np.vander(tn, degree + 1)
+    for _ in range(8):                                       # weighted curve fit, off slices down-weighted
+        w = np.sqrt(weight)[:, None]
+        coef, *_ = np.linalg.lstsq(design * w, pts * w, rcond=None)
+        fitted = design @ coef
+        residual = np.linalg.norm(pts - fitted, axis=1)
+        scale = 1.5 * float(np.median(residual)) + 0.5       # mm
+        weight = base_weight / (1.0 + (residual / scale) ** 2)
+    shift = np.zeros((n_slices, 3))
+    for i, k in enumerate(use):
+        move = fitted[i] - centres[k]
+        shift[k] = move - float(move @ normal) * normal      # in the plane of the slice
+    for column in range(3):                                  # slices without a cavity follow their neighbours
+        shift[:, column] = np.interp(offset, offset[use], shift[use, column])
+    phase_data = dict(phase_data, _offset=offset)
+    shift = refine_by_outline(phase_data, shift, use)        # second stage: match the outlines of neighbouring slices
+    size = np.linalg.norm(shift[use], axis=1)
+    return {"offset": offset, "shift": shift, "origin": plane[0], "normal": normal,
+            "largest_mm": float(size.max()), "mean_mm": float(size.mean())}
+
+
+def apply_slice_alignment(points, alignment):
+    """Points (N, 3) moved with the shift of the slice they lie in (linear between slices)."""
+    if alignment is None:
+        return points
+    points = np.asarray(points, dtype=np.float64)
+    along = (points - alignment["origin"]) @ alignment["normal"]
+    moved = np.stack([np.interp(along, alignment["offset"], alignment["shift"][:, c]) for c in range(3)], axis=1)
+    return (points + moved).astype(np.float32 if getattr(points, "dtype", None) == np.float32 else np.float64)
+
+
 def vertex_areas(mesh):
     """Area share of every vertex (a third of each triangle around it), in mm^2."""
     surface = mesh if mesh.is_all_triangles else mesh.triangulate()
@@ -1852,6 +1985,7 @@ class ViewerTab(QWidget):
         self.bounds_cache = {}  # result -> box around the heart over all phases (fixed axis grid)
         self.curve_cache = {}  # (result, surface, field, ...) -> averages per frame
         self.mesh_cache = OrderedDict()  # finished surfaces, so scrubbing back over seen phases is quick
+        self.align_cache = {}  # result -> slice_alignment() of its ED frame
 
         self.play_timer = QTimer(self)
         self.play_timer.timeout.connect(self.advance_phase)
@@ -2009,6 +2143,31 @@ class ViewerTab(QWidget):
             "next to it are less reliable. Unticked: show the surface exactly as segmented.")
         self.close_ends_check.stateChanged.connect(lambda *_: self.render())
         layout.addWidget(self.close_ends_check)
+
+        self.align_check = QCheckBox("Align the slices (removes breath-hold offsets)")
+        self.align_check.setChecked(True)
+        self.align_check.setToolTip(
+            "Every short-axis slice is a separate breath-hold, so the heart sits a little differently in each "
+            "slice and the surface shows steps. Ticked: a smooth, gently curved line (the long axis) is fitted through the "
+            "cavity centres of the end-diastolic frame and every slice is moved in its plane onto that line. The "
+            "same move is used in all frames, so the real movement of the heart is kept. Only the picture changes: "
+            "your segmentation, the displacement and all numbers stay as they are.")
+        self.align_check.stateChanged.connect(lambda *_: self.render())
+        layout.addWidget(self.align_check)
+
+        gap_row = QHBoxLayout()
+        gap_row.addWidget(QLabel("Fill gaps between slices (slices):"))
+        self.gap_spin = QSpinBox()
+        self.gap_spin.setRange(0, 4)
+        self.gap_spin.setValue(2)
+        self.gap_spin.setToolTip(
+            "A slice where the wall was missed or drawn thin leaves a slit in the surface. A hole of up to this many "
+            "slices, with wall in the slices on both sides, is filled before the surface is built. 0 = off. Only the "
+            "picture changes; your segmentation stays as it is.")
+        self.gap_spin.valueChanged.connect(lambda *_: self.render())
+        gap_row.addWidget(self.gap_spin)
+        gap_row.addStretch(1)
+        layout.addLayout(gap_row)
 
 
         def button(text, slot, box=None):
@@ -2607,7 +2766,7 @@ class ViewerTab(QWidget):
         self.play_timer.stop()
         self.playing = False
         self.play_button.setText("Play cardiac cycle")
-        for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache):
+        for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache, self.align_cache):
             cache.clear()
         self._grid_ref = {}
         self._prefetch_skip = set()
@@ -2993,12 +3152,33 @@ class ViewerTab(QWidget):
             return phase_data["inner"]
         return phase_data["outer"]
 
+    def _alignment(self, result):
+        """slice_alignment() of this result (from its ED frame), or None when it is switched off or there is no LV
+        or too little of it. Remembered per result."""
+        if not self.align_check.isChecked():
+            return None
+        if result not in self.align_cache:
+            try:
+                reference = self._reference(result)
+                data = self._phase(result, reference)
+                self.align_cache[result] = slice_alignment(data) if data.get("has_lv", True) else None
+            except Exception:  # noqa: BLE001 - the picture is then simply not aligned
+                self.align_cache[result] = None
+        self._show_alignment_size()
+        return self.align_cache[result]
+
+    def _show_alignment_size(self):
+        """Tell how large the slice shifts are, next to the tick box."""
+        sizes = [f"{self.align_cache[r]['largest_mm']:.1f}" for r in sorted(self.align_cache) if self.align_cache[r]]
+        base = "Align the slices (removes breath-hold offsets"
+        self.align_check.setText(base + (f"; largest shift {' / '.join(sizes)} mm)" if sizes else ")"))
+
     MESH_CACHE_LIMIT = 300  # finished surfaces kept (2 results x 2 surfaces x 50 phases = 200)
 
     def _surface_key(self, result, phase, geometry_source, colouring, part):
         return (result, phase, geometry_source, colouring, part,
                 self.sdf_spin.value(), self.iteration_spin.value(), self.relax_spin.value(),
-                self.close_ends_check.isChecked(),
+                self.close_ends_check.isChecked(), self.align_check.isChecked(), self.gap_spin.value(),
                 self.deformation_scale_spin.value() if geometry_source == "Displacement-deformed ED" else None)
 
     def _build_surface(self, result, phase, geometry_source, colouring, part="LV Wall"):
@@ -3024,7 +3204,7 @@ class ViewerTab(QWidget):
         geometry_phase = phase if geometry_source == "Actual selected phase" else reference
         phase_data = self._phase(result, geometry_phase)
         mesh, spacing = reconstruct_sdf_mesh(
-            mask=self.select_mask(phase_data, part),
+            mask=fill_slice_gaps(self.select_mask(phase_data, part), self.gap_spin.value()),
             x=phase_data["x"], y=phase_data["y"], z=phase_data["z"],
             smoothing_mm=self.sdf_spin.value(),
             mesh_iterations=self.iteration_spin.value(),
@@ -3068,6 +3248,10 @@ class ViewerTab(QWidget):
         if geometry_source == "Displacement-deformed ED":
             scale = float(self.deformation_scale_spin.value())
             mesh.points = np.asarray(mesh.points).copy() + scale * vectors
+
+        alignment = self._alignment(result)                     # the picture only: values were sampled before
+        if alignment is not None:
+            mesh.points = apply_slice_alignment(mesh.points, alignment)
 
         return {"mesh": mesh, "spacing": spacing, "scalar": scalar_name,
                 "geometry_phase": geometry_phase, "reference": reference}
@@ -3304,6 +3488,9 @@ class ViewerTab(QWidget):
                     if vectors is not None and deformed:  # deform after the scalars are sampled
                         mesh.points = np.asarray(mesh.points).copy() + \
                             float(self.deformation_scale_spin.value()) * vectors
+                alignment = self._alignment(result)             # the same slice move as for the LV
+                if alignment is not None:
+                    mesh.points = apply_slice_alignment(mesh.points, alignment)
                 if result == "B" and offset is not None and np.any(offset):
                     mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
                 colour = PART_COLOURS[(part, result)]
