@@ -198,7 +198,7 @@ def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
     tasks = []  # (item, folder, phase_index)
 
     def phase_folder(root, phase_index):
-        return root / ("Unassigned_Phase" if phase_index is None else f"Phase_{phase_index:02d}")
+        return root / ("Unassigned_Phase" if phase_index is None else f"Phase_{phase_index + 1:02d}")
 
     sax = [i for i in all_images if i["axis"] == "SAX"]
     sax_phases = defaultdict(list)
@@ -251,7 +251,7 @@ def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
             "group": item["group"],
             "series_description": item["description"],
             "series_uid": item["series_uid"],
-            "phase_index": "" if phase_index is None else phase_index,
+            "phase_index": "" if phase_index is None else phase_index + 1,   # counted from 1, like the folders
             "trigger_time_ms": "" if item["trigger"] is None else item["trigger"],
             "slice_coordinate": "" if item["position"] is None else item["position"],
             "source_file": str(item["path"]),
@@ -282,13 +282,13 @@ def reorganise_dicoms(ctl, input_dir, output_dir, clear_previous=False):
         ctl.log(f"  {axis}: {sum(i['axis'] == axis for i in all_images)}")
     ctl.log("\nSAX images per phase:")
     for phase_index, images in sorted(sax_phases.items()):
-        ctl.log(f"  Phase {phase_index:02d}: {len(images)}")
+        ctl.log(f"  Phase {phase_index + 1:02d}: {len(images)}")
     ctl.log("\nLAX images per view:")
     for view in ("2Ch", "3Ch", "4Ch"):
         ctl.log(f"  {view}: {sum(i['axis'] == 'LAX' and i['group'] == view for i in all_images)}")
     ctl.log("\nFlow images per phase:")
     for phase_index, images in sorted(flow_phases.items()):
-        ctl.log(f"  Phase {phase_index:02d}: {len(images)}")
+        ctl.log(f"  Phase {phase_index + 1:02d}: {len(images)}")
     if failed:
         ctl.log("\nFirst unreadable files:")
         for filename, error in failed[:10]:

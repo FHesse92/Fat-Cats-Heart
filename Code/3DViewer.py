@@ -904,7 +904,7 @@ COMPONENT_KEYS = {
 }
 RADIAL_PCT_NAME = "Radial displacement as % of the ED radius"
 FIELD_KEYS = {**STRAIN_KEYS, **DISPLACEMENT_KEYS, **COMPONENT_KEYS}   # menu text -> field name
-METHOD_NAMES = {"outline": "Contour polar mapping", "segmentation": "Contour-based Demons",
+METHOD_NAMES = {"outline": "Polar mapping", "feature": "Feature tracking", "segmentation": "Contour-based Demons",
                 "image": "Intensity-based Demons"}
 NO_DISPLACEMENT_REASON = "No displacement field has been computed for this result. Run the Displacement tab first."
 
@@ -915,19 +915,20 @@ def field_reasons(status):
     reasons = {name: None for name in FIELD_KEYS}
     if not status["exists"]:
         return {name: NO_DISPLACEMENT_REASON for name in FIELD_KEYS}
-    if status["method"] == "outline":
-        why = ("Contour polar mapping moves the points within each slice only: there is no movement "
+    if status["method"] in ("outline", "feature"):
+        name_ = METHOD_NAMES[status["method"]]
+        why = (name_ + " moves the points within each slice only: there is no movement "
                "along the long axis%s.")
         for name, key in FIELD_KEYS.items():
             if key == "Strain_Longitudinal_pct":
                 reasons[name] = why % ", so no longitudinal strain"
             elif key == "Displacement_Axial_mm":
                 reasons[name] = why % ""
-            elif key == "Displacement_Circumferential_mm":
-                reasons[name] = ("Contour polar mapping keeps every point at its angle around the cavity, "
+            elif key == "Displacement_Circumferential_mm" and status["method"] == "outline":
+                reasons[name] = ("Polar mapping keeps every point at its angle around the cavity, "
                                  "so there is no twist.")
             elif key == "Strain_Volumetric_pct":
-                reasons[name] = ("Contour polar mapping has no movement across slices, so this would only be "
+                reasons[name] = (name_ + " has no movement across slices, so this would only be "
                                  "the change of area, not of volume.")
             elif key == "Strain_Radial_pct" and not status.get("wall", True):
                 reasons[name] = ("Radial strain is the thickening of the wall, and this result has no wall "
@@ -2235,7 +2236,7 @@ class ViewerTab(QWidget):
         folder, phases = Path(self._folder(result)), list(self.phases_by_result.get(result) or [])
         try:
             for filename in (DISPLACEMENT_FILENAME, RV_DISPLACEMENT_FILENAME):
-                paths = [folder / f"Phase_{p:02d}" / filename for p in phases]
+                paths = [folder / f"Phase_{p + 1:02d}" / filename for p in phases]
                 if paths and all(p.is_file() for p in paths):
                     status["exists"] = True
                     with np.load(paths[-1], allow_pickle=False) as d:
@@ -2383,7 +2384,7 @@ class ViewerTab(QWidget):
         if key not in self.references:
             found = None
             for phase in self.phases_by_result.get(result) or []:
-                path = Path(self._folder(result)) / f"Phase_{phase:02d}" / RV_DISPLACEMENT_FILENAME
+                path = Path(self._folder(result)) / f"Phase_{phase + 1:02d}" / RV_DISPLACEMENT_FILENAME
                 if path.is_file():
                     try:
                         with np.load(path, allow_pickle=False) as data:
@@ -2406,7 +2407,7 @@ class ViewerTab(QWidget):
         """Forward (ED->phase) or inverse (phase->ED) displacement data of one result
         (structure 'lv' or 'rv': each has its own file)."""
         filename = RV_DISPLACEMENT_FILENAME if structure == "rv" else DISPLACEMENT_FILENAME
-        path = Path(self._folder(result)) / f"Phase_{phase_index:02d}" / filename
+        path = Path(self._folder(result)) / f"Phase_{phase_index + 1:02d}" / filename
         if not path.is_file():
             raise FileNotFoundError(
                 f"Displacement field of result {result} not found: {path}\n"
@@ -3638,7 +3639,7 @@ class ViewerTab(QWidget):
             part = self.current_parts.get(key, "LV Wall")
             mesh_dir = Path(self._folder(result)) / "SDF_Meshes"
             mesh_dir.mkdir(parents=True, exist_ok=True)
-            output_file = mesh_dir / (f"Phase_{self._phase_of(result, self.current_phase):02d}_Result_{result}_"
+            output_file = mesh_dir / (f"Phase_{self._phase_of(result, self.current_phase) + 1:02d}_Result_{result}_"
                                       f"{part.lower().replace(' ', '_')}_{tag(self.geometry_source_combo)}_"
                                       f"{tag(self.colouring_combo)}_SDF.vtp")
             mesh.save(str(output_file))

@@ -10,7 +10,7 @@ Keep these six files in ONE folder:
     Main.py                   this file: window, Setup tab, shared helpers
     Reorganise.py             re-organise raw CMRI DICOM
     Segment.py                FCN / CineMA / PULSE segmentation -> LV_3D_Grid
-    Displacement.py           contour polar mapping displacement (LV)
+    Displacement.py           polar mapping / feature tracking displacement (LV)
     2DViewer.py               2D Viewer: DICOM vs segmentation, side by side
     3DViewer.py               3D Viewer: SDF mesh, displacement / strain
 
@@ -385,7 +385,7 @@ def _phases_with(grid_dir, filenames):
     for folder in Path(grid_dir).glob("Phase_*"):
         if any((folder / name).is_file() for name in filenames):
             try:
-                phases.append(int(folder.name.split("_")[-1]))
+                phases.append(int(folder.name.split("_")[-1]) - 1)   # folders count from 1
             except ValueError:
                 continue
     return sorted(phases)
@@ -470,7 +470,7 @@ def list_rv_phases(grid_dir):
 def load_rv_phase(grid_dir, phase_index, shape):
     """Right-ventricle masks of one phase, or None when Segment has not segmented the RV (or the
     file belongs to a different slice stack than the LV grid). RV labels: 1 wall, 2 cavity."""
-    rv_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / RV_NPZ_FILENAME
+    rv_file = Path(grid_dir) / f"Phase_{phase_index + 1:02d}" / RV_NPZ_FILENAME
     if not rv_file.is_file():
         return None
     try:
@@ -492,7 +492,7 @@ def load_rv_phase(grid_dir, phase_index, shape):
 
 def _load_rv_only_phase(grid_dir, phase_index):
     """Phase data for a result that has only the right ventricle: an empty LV on the RV's grid."""
-    rv_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / RV_NPZ_FILENAME
+    rv_file = Path(grid_dir) / f"Phase_{phase_index + 1:02d}" / RV_NPZ_FILENAME
     if not rv_file.is_file():
         return None
     with np.load(rv_file, allow_pickle=False) as data:
@@ -511,7 +511,7 @@ def _load_rv_only_phase(grid_dir, phase_index):
 
 
 def load_phase(grid_dir, phase_index, remove_stray=True):
-    npz_file = Path(grid_dir) / f"Phase_{phase_index:02d}" / NPZ_FILENAME
+    npz_file = Path(grid_dir) / f"Phase_{phase_index + 1:02d}" / NPZ_FILENAME
     if not npz_file.is_file():
         rv_only = _load_rv_only_phase(grid_dir, phase_index)
         if rv_only is None:
@@ -575,7 +575,7 @@ def cavity_volumes(grid_dir, phases):
 
     counts = []
     for phase in phases:
-        path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
+        path = Path(grid_dir) / f"Phase_{phase + 1:02d}" / NPZ_FILENAME
         if not path.is_file():  # right-ventricle-only phase: no LV cavity
             counts.append(0)
             continue
@@ -657,9 +657,9 @@ def phase_times(grid_dir, phases):
     """Trigger time (ms after the R wave) of every phase: the median over its slices, or None."""
     times = []
     for phase in phases:
-        path = Path(grid_dir) / f"Phase_{phase:02d}" / NPZ_FILENAME
+        path = Path(grid_dir) / f"Phase_{phase + 1:02d}" / NPZ_FILENAME
         if not path.is_file():  # right-ventricle-only phase
-            path = Path(grid_dir) / f"Phase_{phase:02d}" / RV_NPZ_FILENAME
+            path = Path(grid_dir) / f"Phase_{phase + 1:02d}" / RV_NPZ_FILENAME
         with np.load(path, allow_pickle=False) as data:
             if "trigger_times_ms" not in data:
                 return None
@@ -701,7 +701,7 @@ class PhaseMatcher:
         """Phase number of B matching `phase_a` of A."""
         phases_a, phases_b = list(phases_a), list(phases_b)
         if phase_a not in phases_a:
-            raise ValueError(f"Phase {phase_a} is not available in slot A.")
+            raise ValueError(f"Phase {phase_a + 1} is not available in slot A.")
         i = phases_a.index(phase_a)
         if mode == "landmarks":
             a, b = self._info("A", phases_a), self._info("B", phases_b)
@@ -741,7 +741,7 @@ class PhaseMatcher:
 def stored_reference_phase(grid_dir, phases):
     """Reference phase recorded in the displacement files, or None."""
     for phase in phases:
-        path = Path(grid_dir) / f"Phase_{phase:02d}" / DISPLACEMENT_FILENAME
+        path = Path(grid_dir) / f"Phase_{phase + 1:02d}" / DISPLACEMENT_FILENAME
         if path.is_file():
             try:
                 with np.load(path, allow_pickle=False) as data:

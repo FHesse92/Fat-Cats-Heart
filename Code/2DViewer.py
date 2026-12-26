@@ -21,6 +21,7 @@ from pathlib import Path
 
 from scipy.ndimage import (
     binary_erosion,
+    map_coordinates,
 )
 
 from PyQt5.QtCore import QTimer, Qt
@@ -45,6 +46,7 @@ from PyQt5.QtWidgets import (
 
 # shared code: Main registers itself under this name when run as a script
 from Main import (
+    DISPLACEMENT_FILENAME,
     NPZ_FILENAME,
     PHASE_MATCH_MODES,
     PhaseMatcher,
@@ -228,6 +230,44 @@ def render_outline_comparison(gray, labels_a, labels_b, show_myo, show_cav, rv_a
     return base.clip(0, 255).astype(np.uint8)
 
 
+MOVED_RGB = np.array([255, 225, 0], dtype=np.float32)      # outline of the moved ED segmentation (yellow)
+
+
+def moved_reference_labels(folder, phase):
+    """The end-diastolic (reference) segmentation moved into `phase` by the stored displacement field.
+    Every voxel of `phase` looks up the reference label at x + inverse_u(x) (inverse field, phase -> ED, stored on
+    the grid of this phase). Returns (labels, reference_phase): labels (slice, row, column) uint8, 0 background,
+    1 wall, 2 cavity - or (None, reason) when there is no displacement field for this phase."""
+    path = Path(folder) / f"Phase_{phase + 1:02d}" / DISPLACEMENT_FILENAME
+    if not path.is_file():
+        return None, "no displacement field for this phase (run the Displacement tab)"
+    with np.load(path, allow_pickle=False) as d:
+        if "inverse_displacement" not in d.files:
+            return None, "this displacement file has no inverse field (run the Displacement tab again)"
+        reference = int(d["reference_phase"])
+        inverse = np.asarray(d["inverse_displacement"], dtype=np.float64)
+        spacing = np.asarray(d["inverse_spacing"], dtype=np.float64)
+        direction = np.asarray(d["inverse_direction"], dtype=np.float64).reshape(3, 3)
+    ref = load_phase(folder, reference)
+    ref_inner, ref_outer = np.asarray(ref["inner"], bool), np.asarray(ref["outer"], bool) | np.asarray(ref["inner"], bool)
+    if inverse.shape[:3] != ref_inner.shape:
+        return None, "the displacement field and the segmentation have different shapes (run Displacement again)"
+    if reference == phase:
+        moved_inner, moved_outer = ref_inner, ref_outer
+    else:
+        to_index = np.linalg.inv(direction @ np.diag(spacing))             # patient mm -> shifts along (i, j, k)
+        shifts = inverse @ to_index.T
+        grids = np.meshgrid(*[np.arange(n, dtype=np.float64) for n in ref_inner.shape], indexing="ij")
+        coords = np.stack([grids[0] + shifts[..., 2], grids[1] + shifts[..., 1], grids[2] + shifts[..., 0]])
+        moved_inner = map_coordinates(ref_inner.astype(np.float32), coords, order=1, mode="nearest") > 0.5
+        moved_outer = map_coordinates(ref_outer.astype(np.float32), coords, order=1, mode="nearest") > 0.5
+        moved_outer |= moved_inner
+    labels = np.zeros(ref_inner.shape, dtype=np.uint8)
+    labels[moved_outer] = 1
+    labels[moved_inner] = 2
+    return labels, reference
+
+
 # ============================================================
 # AGREEMENT BETWEEN TWO RESULTS
 # ============================================================
@@ -281,7 +321,7 @@ def format_dice(scores):
 @lru_cache(maxsize=256)
 def load_labels_only(folder, phase):
     """Just the label volume of one phase (fast: skips the coordinate grids)."""
-    with np.load(Path(folder) / f"Phase_{phase:02d}" / NPZ_FILENAME, allow_pickle=False) as data:
+    with np.load(Path(folder) / f"Phase_{phase + 1:02d}" / NPZ_FILENAME, allow_pickle=False) as data:
         labels = data["labels"].copy()
     # agreement is judged on the LV only; stray masks must not count for either result
     _, _, stray = split_lv_and_stray(labels, labels > 0, labels == 2)
@@ -339,6 +379,7 @@ class CompareTab(QWidget):
         self.data_phase = None
         self.phase_of = {}  # phase number shown for each slot (differs between two patients)
         self.matcher = PhaseMatcher(ctx)
+        self.moved_cache = {}
         self._loaded = False
 
         self.play_timer = QTimer(self)
@@ -433,13 +474,19 @@ class CompareTab(QWidget):
         self.stray_check.setChecked(True)
         self.stray_check.setToolTip("Masks that are not part of the LV are drawn in magenta. "
                                     "They are left out of the 3D viewer and the Dice scores.")
+        self.moved_check = QCheckBox("Moved ED Segmentation")
+        self.moved_check.setToolTip("Draws the end-diastolic segmentation, moved into the shown phase by the "
+                                    "displacement field, as a yellow outline on the image (LV Wall = outer "
+                                    "outline, LV Cavity = inner outline). Compare it with your real segmentation: "
+                                    "the gap shows where the field does not follow it. Needs the Displacement "
+                                    "tab to have been run. The Information box gives the Dice overlap.")
         self.crop_check = QCheckBox("Zoom to Heart")
         self.diff_check = QCheckBox("Compare Panel")
         self.diff_check.setChecked(True)
         self.diff_check.setToolTip("Outlines of both results on one DICOM slice. Only available for the "
                                    "same data with 'Match phases by' set to phase number.")
         for box in (self.myo_check, self.cav_check, self.rv_wall_check, self.rv_check, self.contour_check,
-                    self.labels_check, self.stray_check, self.crop_check, self.diff_check):
+                    self.labels_check, self.stray_check, self.moved_check, self.crop_check, self.diff_check):
             box.stateChanged.connect(self.update_view)
             options.addWidget(box)
         options.addWidget(QLabel("Overlay opacity"))
@@ -546,6 +593,7 @@ class CompareTab(QWidget):
             return
         self.data = {}
         self.data_phase = None
+        self.moved_cache = {}
         self.matcher.clear()
         load_labels_only.cache_clear()
         previous = self.phases[self.phase_slider.value()] if self.phases else None
@@ -563,7 +611,7 @@ class CompareTab(QWidget):
 
     def _stored_sources(self, key, phase):
         """DICOM files (normalised paths) a result's phase was segmented from, or None."""
-        folder = Path(self.ctx.result_dir(key)) / f"Phase_{phase:02d}"
+        folder = Path(self.ctx.result_dir(key)) / f"Phase_{phase + 1:02d}"
         for name in (NPZ_FILENAME, RV_NPZ_FILENAME):
             file = folder / name
             if file.is_file():
@@ -654,6 +702,25 @@ class CompareTab(QWidget):
                          for key in results}
             self.data_phase = (phase, mode)
         return self.data
+
+    def _moved(self, key, phase):
+        """(labels, reference phase) or (None, reason) from moved_reference_labels, cached per file version."""
+        folder = Path(self.ctx.result_dir(key))
+        path = folder / f"Phase_{phase + 1:02d}" / DISPLACEMENT_FILENAME
+        try:
+            stamp = (path.stat().st_mtime_ns, path.stat().st_size)
+        except OSError:
+            stamp = None
+        cached = self.moved_cache.get((key, phase))
+        if cached is None or cached[0] != stamp:
+            try:
+                cached = (stamp, moved_reference_labels(folder, phase))
+            except Exception as error:  # noqa: BLE001 - shown as a note, never stops the view
+                cached = (stamp, (None, f"the moved segmentation could not be computed ({error})"))
+            if len(self.moved_cache) > 12:
+                self.moved_cache.clear()
+            self.moved_cache[(key, phase)] = cached
+        return cached[1]
 
     def show_all_dice(self):
         if len(self.available_results()) == 2 and self._same_images() and \
@@ -810,6 +877,7 @@ class CompareTab(QWidget):
             if same and len(set(slice_counts.values())) > 1:
                 notes.append(warning_html(f"the results have different slice counts {slice_counts}; "
                                           "slices may not correspond."))
+            lines = []
             sources, images, labels = {}, {}, {}
             for key in results:
                 k = index[key]
@@ -858,6 +926,31 @@ class CompareTab(QWidget):
                     stray=data[key]["stray"][index[key]], show_stray=self.stray_check.isChecked(),
                     rv=None if data[key]["rv"] is None else data[key]["rv"]["labels"][index[key]],
                     show_rv=self.rv_check.isChecked(), show_rv_wall=self.rv_wall_check.isChecked())
+                if self.moved_check.isChecked():
+                    moved, why = self._moved(key, self.phase_of[key])
+                    if moved is None:
+                        notes.append(f"<i>{escape(slot_name(self.ctx, key))}: {escape(str(why))}</i>")
+                    elif moved.shape != data[key]["labels"].shape:
+                        notes.append(f"<i>{escape(slot_name(self.ctx, key))}: the moved segmentation has a "
+                                     "different shape from the segmentation (run Displacement again)</i>")
+                    else:
+                        k = index[key]
+                        rendered = rendered.copy()
+                        if self.myo_check.isChecked():
+                            rendered[outline(moved[k] > 0, 1)] = MOVED_RGB
+                        if self.cav_check.isChecked():
+                            rendered[outline(moved[k] == 2, 1)] = MOVED_RGB
+                        real = np.asarray(data[key]["labels"])
+
+                        def score(a, b):
+                            value = dice(a, b)
+                            return "-" if value is None else f"{value:.3f}"
+                        lines.append(
+                            f'<b style="color:#8b0000;">{escape(slot_name(self.ctx, key))}</b>: '
+                            f"ED segmentation moved into this phase (yellow outline), Dice with the real "
+                            f"segmentation: this slice: cavity {score(moved[k] == 2, real[k] == 2)}, "
+                            f"wall+cavity {score(moved[k] > 0, real[k] > 0)}; all slices: cavity "
+                            f"{score(moved == 2, real == 2)}, wall+cavity {score(moved > 0, real > 0)}")
                 rows, cols = window(key)
                 self.panels[key].set_image(rendered[rows, cols])
                 self.panels[key].set_title(slot_name(self.ctx, key))  # just the Patient Name
@@ -882,7 +975,6 @@ class CompareTab(QWidget):
             self.slice_label.setText(f"{index[first] + 1}/{counts[first]}")
             if different:
                 self.slice_label_b.setText(f"{index[results[1]] + 1}/{counts[results[1]]}")
-            lines = []
             self.dice_box.setVisible(compare)
             if compare:
                 self._fill_dice(data, labels, index, counts, first)

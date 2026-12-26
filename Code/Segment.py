@@ -922,7 +922,7 @@ def predict_pulse_masks(ctl, phase_groups, predictor, orientation, reverse_slice
         images = [read_dicom_image(r["path"])[..., 0] for r in ordered]
         shapes = {a.shape for a in images}
         if len(shapes) != 1:
-            raise ValueError(f"Phase {phase_index}: inconsistent image dimensions: {shapes}")
+            raise ValueError(f"Phase {phase_index + 1}: inconsistent image dimensions: {shapes}")
         volume = np.stack([apply_orientation(a, orientation).T for a in images], axis=-1)  # (x,y,z)
         prediction = pulse_volume_labels(volume, predictor)
         _store_phase_prediction(ordered, images, prediction, orientation, keep_largest)
@@ -941,11 +941,11 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
 
     shapes = {r["labels"].shape for r in records}
     if len(shapes) != 1:
-        raise ValueError(f"Phase {phase_index}: inconsistent image dimensions: {shapes}")
+        raise ValueError(f"Phase {phase_index + 1}: inconsistent image dimensions: {shapes}")
 
     orientations = np.array([r["orientation"] for r in records])
     if not np.allclose(orientations, orientations[0], atol=1e-4):
-        raise ValueError(f"Phase {phase_index}: slice orientations differ. "
+        raise ValueError(f"Phase {phase_index + 1}: slice orientations differ. "
                          "Resample slices to a common 3D grid before meshing.")
 
     labels = np.stack([r["labels"] for r in records], axis=0)
@@ -953,7 +953,7 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
     inner_volume = np.stack([r["inner_mask"] for r in records], axis=0)
     grid_x, grid_y, grid_z = make_physical_grid(records, labels.shape)
 
-    phase_dir = Path(grid_dir) / f"Phase_{phase_index:02d}"
+    phase_dir = Path(grid_dir) / f"Phase_{phase_index + 1:02d}"
     phase_dir.mkdir(parents=True, exist_ok=True)
 
     np.savez_compressed(
@@ -981,7 +981,7 @@ def save_phase_grid(ctl, grid_dir, phase_index, records, export_csv, model_name=
             writer.writerows(zip(grid_x[k, j, i], grid_y[k, j, i], grid_z[k, j, i],
                                  labels[k, j, i], k, j, i))
 
-    ctl.log(f"Phase {phase_index:02d}: shape={labels.shape}, slices={len(records)}, "
+    ctl.log(f"Phase {phase_index + 1:02d}: shape={labels.shape}, slices={len(records)}, "
             f"LV wall voxels={int(np.sum(labels == 1))}, LV cavity voxels={int(np.sum(labels == 2))}")
 
 
@@ -993,7 +993,7 @@ def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
     outer = np.stack([r["rv_outer_mask"] for r in records], axis=0)
     inner = np.stack([r["rv_inner_mask"] for r in records], axis=0)
     labels = np.stack([r["rv_labels"] for r in records], axis=0)
-    phase_dir = Path(grid_dir) / f"Phase_{phase_index:02d}"
+    phase_dir = Path(grid_dir) / f"Phase_{phase_index + 1:02d}"
     lv_file = phase_dir / NPZ_FILENAME
     if lv_file.is_file():
         with np.load(lv_file, allow_pickle=False) as data:
@@ -1014,7 +1014,7 @@ def save_rv_grid(ctl, grid_dir, phase_index, records, model_name=""):
         trigger_times_ms=np.asarray([r["trigger"] for r in records], dtype=np.float32),
         segmentation_model=np.asarray(str(model_name)),
     )
-    ctl.log(f"Phase {phase_index:02d}: RV wall voxels={int(np.sum(labels == 1))}, "
+    ctl.log(f"Phase {phase_index + 1:02d}: RV wall voxels={int(np.sum(labels == 1))}, "
             f"RV cavity voxels={int(np.sum(labels == 2))}")
 
 
@@ -1820,9 +1820,9 @@ def analyse_blood_pool_images(ctl, images, pixel_sizes, triggers, phases):
     ed_phase, es_phase = phases[choice["ed"]], phases[choice["es"]]
     ed_area, es_area = float(signal[choice["ed"]]), float(signal[choice["es"]])
     ef_area = 100.0 * (ed_area - es_area) / ed_area
-    ctl.log(f"ED phase {ed_phase:02d}: {choice['ed_method']}."
+    ctl.log(f"ED phase {ed_phase + 1:02d}: {choice['ed_method']}."
             + (f" NOTE: {choice['ed_note']}." if choice["ed_note"] else ""))
-    ctl.log(f"ES phase {es_phase:02d}: smallest blood-pool area in the usual end-systole window."
+    ctl.log(f"ES phase {es_phase + 1:02d}: smallest blood-pool area in the usual end-systole window."
             + (f" NOTE: {choice['es_note']}." if choice["es_note"] else "")
             + f" The area changes by {choice['change'] * 100:.0f} % over the cycle.")
     for index in np.nonzero(leaks)[0]:
@@ -1891,7 +1891,7 @@ def predict_cinema_masks(ctl, phase_groups, predictor, orientation, reverse_slic
         images = [read_dicom_image(r["path"])[..., 0] for r in ordered]
         shapes = {a.shape for a in images}
         if len(shapes) != 1:
-            raise ValueError(f"Phase {phase_index}: inconsistent image dimensions: {shapes}")
+            raise ValueError(f"Phase {phase_index + 1}: inconsistent image dimensions: {shapes}")
         rows, cols = images[0].shape
         if (rows > CINEMA_INPUT_SIZE[1] or cols > CINEMA_INPUT_SIZE[0]) and not warned:
             ctl.log(f"NOTE: images are {rows}x{cols} px; CineMA takes 192x192, so the centre of "
@@ -2008,7 +2008,7 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
     for phase_index, phase_records in sorted(phase_groups.items()):
         ctl.check()
         if len(phase_records) != len(by_series):
-            ctl.log(f"WARNING Phase {phase_index:02d}: {len(phase_records)} images "
+            ctl.log(f"WARNING Phase {phase_index + 1:02d}: {len(phase_records)} images "
                     f"for {len(by_series)} series.")
         try:
             if do_lv:
@@ -2020,10 +2020,10 @@ def segment_short_axis(ctl, source_dir, grid_dir, model, outer_weights, inner_we
                              else f"{model_name} (RV cavity)")
         except Exception as exc:  # noqa: BLE001
             failed_phases.append(phase_index)
-            ctl.log(f"ERROR Phase {phase_index:02d} not saved: {exc}")
+            ctl.log(f"ERROR Phase {phase_index + 1:02d} not saved: {exc}")
 
     stale = [p for p in list_phases(grid_dir)
-             if do_lv and (grid_dir / f"Phase_{p:02d}" / DISPLACEMENT_FILENAME).is_file()]
+             if do_lv and (grid_dir / f"Phase_{p + 1:02d}" / DISPLACEMENT_FILENAME).is_file()]
     if stale:
         ctl.log("\nNOTE: displacement files from an earlier run exist. They were computed on the "
                 "previous segmentation - re-run Displacement.")

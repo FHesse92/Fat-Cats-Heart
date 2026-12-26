@@ -1,17 +1,21 @@
 """
-Fat Cat's Heart - displacement (contour polar mapping)
+Fat Cat's Heart - displacement (polar mapping or feature tracking)
 ============================================================
-Computes how the left ventricle moves from the end-diastolic (ED) phase to every other phase, straight
-from the cavity and outer outlines of the segmentation (no image registration), and saves
+Computes how the left ventricle moves from the end-diastolic (ED) phase to every other phase, and saves
 lv_displacement.npz beside each phase's lv_3d_grid.npz: a forward ED->phase field on the ED grid and
 (optionally) an inverse phase->ED field on the phase grid, in patient-coordinate millimetres.
 
 What is done, in order:
-  1. Contour polar mapping: in every short-axis slice each point keeps its direction from the centre
-     of the cavity and is moved radially so that the cavity outline and the outer outline land on the
-     outlines of the other phase.
-  2. Smoothing over time: the outlines of every slice are smoothed over the cardiac cycle (treated as
-     a loop), after single-phase jumps have been removed.
+  1. One of two methods:
+       Polar mapping: straight from the outlines of the segmentation (no images). In every short-axis
+       slice each point keeps its direction from the centre of the cavity and is moved radially so that the
+       cavity outline and the outer outline land on the outlines of the other phase.
+       Feature tracking: the ED outlines are followed through the cine images from phase to phase (small
+       image patches, Lucas-Kanade), back to the ED image; the drift is taken out, the points are put back
+       onto your outlines (only the movement along the outline is kept from the images) and the movement
+       of the points is spread over the slice (thin-plate spline). Needs the DICOM files.
+  2. Smoothing over time: the outlines (polar mapping) or tracked points (feature tracking) of every slice
+     are smoothed over the cardiac cycle (treated as a loop), after single-phase jumps have been removed.
   3. Wall volume correction: the heart muscle is nearly incompressible, so the field is corrected until
      the wall keeps its volume, as far as the overlap with the segmentation allows.
 The right ventricle is not computed here (yet).
@@ -32,6 +36,7 @@ from scipy.ndimage import gaussian_filter, gaussian_filter1d, map_coordinates, m
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -122,13 +127,14 @@ STRUCTURE_FILES = {
 }
 
 REGISTER_OUTLINE = "outline"       # stored in the files (the 3D Viewer shows it as the method name)
-METHOD_VERSION = 7                 # 7: contour polar mapping only, smoothing over time, wall volume correction
+METHOD_VERSION = 8                 # 8: polar mapping or feature tracking, smoothing over time, wall volume correction
 
 def load_geometry(grid_dir, phase, filename):
-    """Coordinate grids stored in one phase's segmentation file."""
-    with np.load(Path(grid_dir) / f"Phase_{phase:02d}" / filename, allow_pickle=False) as data:
+    """Coordinate grids (and the DICOM file names) stored in one phase's segmentation file."""
+    with np.load(Path(grid_dir) / f"Phase_{phase + 1:02d}" / filename, allow_pickle=False) as data:
         return {"x": data["grid_x_mm"].copy(), "y": data["grid_y_mm"].copy(),
-                "z": data["grid_z_mm"].copy()}
+                "z": data["grid_z_mm"].copy(),
+                "source_files": [str(f) for f in data["source_files"]] if "source_files" in data.files else []}
 
 
 OUTLINE_ANGLES = 90          # directions around the cavity in every slice
@@ -511,22 +517,331 @@ def mask_volume_table(grid_dir, phases, structure):
     return np.asarray(wall), np.asarray(cavity)
 
 
-def quality_text(q, before=None):
-    """One log line for registration_quality(); `before` = the same for the plain polar mapping."""
-    text = (f"  check: cavity overlap {q['dice_cavity']:.3f}, wall+cavity overlap {q['dice_outer']:.3f}, "
-            f"folded {q['folded_pct']:.2f} % of the heart (most in slice {q.get('folded_slice', 0)}), "
-            f"largest shift {q['max_shift_mm']:.1f} mm (slice {q.get('shift_slice', 0)}), "
-            f"wall volume change {q.get('wall_volume_change_pct', 0.0):+.0f} %")
-    if before is not None:
-        text += (f"  [plain polar mapping: cavity {before['dice_cavity']:.3f}, outer {before['dice_outer']:.3f}, "
-                 f"folded {before['folded_pct']:.2f} %]")
-    return text
+def quality_text(q, before=None, steps=""):
+    """Log text for registration_quality(). With `before` (the same numbers for the field as it came out of the
+    method, without the later steps named in `steps`) that line comes first, then the final field."""
+    final = (f"cavity overlap {q['dice_cavity']:.3f}, wall+cavity overlap {q['dice_outer']:.3f}, "
+             f"folded {q['folded_pct']:.2f} % of the heart (most in slice {q.get('folded_slice', 0) + 1}), "
+             f"largest shift {q['max_shift_mm']:.1f} mm (slice {q.get('shift_slice', 0) + 1}), "
+             f"wall volume change {q.get('wall_volume_change_pct', 0.0):+.0f} %")
+    if before is None:
+        return "  check: " + final
+    return (f"  check before {steps}: cavity overlap {before['dice_cavity']:.3f}, "
+            f"wall+cavity overlap {before['dice_outer']:.3f}, folded {before['folded_pct']:.2f} %\n"
+            f"  check of the final field: " + final)
+
+
+# ============================================================
+# FEATURE TRACKING (image based, slice by slice)
+# ============================================================
+# The outlines of the end-diastolic (ED) phase are followed through the cine images from phase to phase:
+# small patches of grey values around points on the cavity outline and on the outer outline are searched
+# in the next image (Lucas-Kanade, sub-pixel), the movement is smoothed along each outline weighted by how
+# well the patch can be located, and the points are optionally put back onto the outlines of your
+# segmentation (only the position ALONG the outline is kept from the images). Going once round the cycle
+# brings the points back to the ED image; whatever they have drifted is taken out again.
+
+METHOD_POLAR, METHOD_FEATURE = "outline", "feature"
+METHOD_NAMES = {METHOD_POLAR: "Polar mapping", METHOD_FEATURE: "Feature tracking"}
+FT_NODES = 120               # points on each outline (cavity and outer) per slice
+FT_RING_SIGMA = 3.0          # smoothing of the movement along an outline, in points
+FT_LEVELS, FT_ITERATIONS = 2, 6
+FT_MAX_STEP_PX = 2.0         # largest change of one Lucas-Kanade iteration (pixels)
+FT_MIN_NODE_GAP_MM = 0.6     # outer points closer than this to a cavity point are left out of the field (no wall there)
+FT_SNAP_MAX_MM = 12.0        # (a point further than this from the outline is moved all the way anyway)
+
+
+def read_cine_volume(source_files):
+    """Grey values of one phase: array (slice, row, column), scaled to about 0..1."""
+    import pydicom                                   # only feature tracking needs the images
+    slices = []
+    for filename in source_files:
+        ds = pydicom.dcmread(str(filename))
+        image = ds.pixel_array.astype(np.float32)
+        if image.ndim != 2:
+            raise ValueError(f"Expected 2D short-axis DICOM: {filename}")
+        slices.append(image * float(getattr(ds, "RescaleSlope", 1.0)) + float(getattr(ds, "RescaleIntercept", 0.0)))
+    if len({a.shape for a in slices}) != 1:
+        raise ValueError(f"Slice dimensions differ: {sorted({a.shape for a in slices})}")
+    volume = np.stack(slices, axis=0)
+    scale = float(np.percentile(volume, 99.0))
+    return (volume / max(scale, 1e-6)).astype(np.float32)
+
+
+def _shrink(image):
+    """Half-size copy of a 2D image (smoothed first)."""
+    return gaussian_filter(image, 1.0)[::2, ::2]
+
+
+def lk_track(image0, image1, points, window=9, levels=FT_LEVELS, iterations=FT_ITERATIONS):
+    """Follow `points` (pixels: column, row; array (M, 2)) from image0 to image1 with a pyramidal, windowed
+    Lucas-Kanade tracker (Gaussian weighted patch of window x window pixels). Returns the new positions
+    (M, 2) and a confidence 0..1 per point (how well the patch can be located: low on a straight edge
+    without texture)."""
+    points = np.asarray(points, dtype=np.float64)
+    pyramid = [(np.asarray(image0, np.float32), np.asarray(image1, np.float32))]
+    for _ in range(levels - 1):
+        pyramid.append((_shrink(pyramid[-1][0]), _shrink(pyramid[-1][1])))
+    half = (int(window) - 1) // 2
+    offs = np.arange(-half, half + 1, dtype=np.float64)
+    ox, oy = np.meshgrid(offs, offs)
+    ox, oy = ox.ravel(), oy.ravel()
+    weight = np.exp(-(ox ** 2 + oy ** 2) / (2.0 * (max(window, 3) / 4.0) ** 2))
+    weight /= weight.sum()
+    shift = np.zeros_like(points)
+    confidence = np.zeros(len(points))
+
+    def sample(array, x, y):
+        return map_coordinates(array, [y, x], order=1, mode="nearest")
+
+    for level in range(levels - 1, -1, -1):
+        a0, a1 = pyramid[level]
+        a0, a1 = gaussian_filter(a0, 0.8), gaussian_filter(a1, 0.8)
+        g1y, g1x = np.gradient(a1)
+        scale = 2.0 ** level
+        base = points / scale
+        shift = shift / scale if level == levels - 1 else shift * 2.0
+        x0 = base[:, 0, None] + ox[None, :]
+        y0 = base[:, 1, None] + oy[None, :]
+        template = sample(a0, x0, y0)
+        for _ in range(iterations):
+            x1, y1 = x0 + shift[:, 0, None], y0 + shift[:, 1, None]
+            error = template - sample(a1, x1, y1)
+            gx, gy = sample(g1x, x1, y1), sample(g1y, x1, y1)
+            gxx, gxy, gyy = (weight * gx * gx).sum(1), (weight * gx * gy).sum(1), (weight * gy * gy).sum(1)
+            bx, by = (weight * gx * error).sum(1), (weight * gy * error).sum(1)
+            ridge = 0.03 * max(float(np.median(gxx + gyy)), 1e-9) * 0.5 + 1e-9
+            gxx, gyy = gxx + ridge, gyy + ridge
+            det = gxx * gyy - gxy * gxy
+            dx = (gyy * bx - gxy * by) / det
+            dy = (-gxy * bx + gxx * by) / det
+            step = np.hypot(dx, dy)
+            limit = np.where(step > FT_MAX_STEP_PX, FT_MAX_STEP_PX / np.maximum(step, 1e-12), 1.0)
+            shift = shift + np.stack([dx * limit, dy * limit], axis=1)
+        trace = gxx + gyy - 2.0 * ridge
+        lam_min = 0.5 * (trace - np.sqrt(np.maximum((gxx - gyy) ** 2 + 4.0 * gxy * gxy, 0.0)))
+        lam_min = np.maximum(lam_min, 0.0) + 0.0
+    reference = max(float(np.median(lam_min)), 1e-12)
+    confidence = lam_min / (lam_min + reference)
+    return points + shift, confidence
+
+
+def smooth_along_rings(steps, confidence, n_ring, sigma=FT_RING_SIGMA):
+    """Smooth the movement of the points of an outline along that outline, weighted by confidence.
+    steps (M, 2) with M = 2 * n_ring: the first n_ring points are the cavity outline, the rest the outer one
+    (each a closed curve in angular order)."""
+    out = np.empty_like(steps)
+    for ring in (slice(0, n_ring), slice(n_ring, 2 * n_ring)):
+        w = np.maximum(confidence[ring], 1e-3)
+        num = gaussian_filter1d(steps[ring] * w[:, None], sigma, axis=0, mode="wrap")
+        den = gaussian_filter1d(w, sigma, axis=0, mode="wrap")
+        out[ring] = num / den[:, None]
+    return out
+
+
+def signed_distance(mask, sx, sy):
+    """Signed distance (mm, positive outside) to the edge of a 2D mask, lightly smoothed."""
+    from scipy.ndimage import distance_transform_edt
+    mask = np.asarray(mask, dtype=bool)
+    sd = distance_transform_edt(~mask, sampling=(sy, sx)) - distance_transform_edt(mask, sampling=(sy, sx))
+    return gaussian_filter(sd.astype(np.float32), 1.0)
+
+
+def snap_to_outline(points_mm, sd, sx, sy, rounds=2):
+    """Move points (mm: X, Y; (M, 2)) onto the zero line of a signed distance map: only the part of the position
+    across the outline is changed, the position along it is kept."""
+    p = np.asarray(points_mm, dtype=np.float64).copy()
+    gy, gx = np.gradient(sd, sy, sx)
+    for _ in range(rounds):
+        coords = [p[:, 1] / sy, p[:, 0] / sx]
+        d = map_coordinates(sd, coords, order=1, mode="nearest")
+        nx_ = map_coordinates(gx, coords, order=1, mode="nearest")
+        ny_ = map_coordinates(gy, coords, order=1, mode="nearest")
+        norm = np.hypot(nx_, ny_)
+        ok = norm > 0.3
+        move = np.where(ok, d / np.maximum(norm, 1e-9) ** 2, 0.0)
+        p[:, 0] -= move * nx_
+        p[:, 1] -= move * ny_
+    return p
+
+
+def ed_nodes(ed_inner, ed_outer, sx, sy, sz):
+    """Points on the ED cavity outline and outer outline of every slice, in angular order (the same angles
+    for both): dict with x (nz, 2*FT_NODES, 2) in mm (X, Y), valid (nz,), weight (nz,) (fading outside the heart)."""
+    ed_inner, ed_outer = np.asarray(ed_inner, bool), np.asarray(ed_outer, bool) | np.asarray(ed_inner, bool)
+    nz = ed_inner.shape[0]
+    theta = np.arange(FT_NODES) * (2.0 * np.pi / FT_NODES)
+    min_area = np.pi * OUTLINE_MIN_RADIUS_MM ** 2
+    has = np.array([m.sum() * sx * sy >= min_area for m in ed_inner])
+    if not has.any():
+        raise ValueError("the reference phase has no cavity outline")
+    nodes = np.full((nz, 2 * FT_NODES, 2), np.nan)
+    for k in np.nonzero(has)[0]:
+        rows, cols = np.nonzero(ed_inner[k])
+        centre = np.array([cols.mean() * sx, rows.mean() * sy])
+        ri = np.maximum(_ray_radii(ed_inner[k], centre, sx, sy, theta), 0.5)
+        ro = np.maximum(_ray_radii(ed_outer[k], centre, sx, sy, theta), ri)
+        direction = np.stack([np.cos(theta), np.sin(theta)], axis=1)
+        nodes[k, :FT_NODES] = centre + ri[:, None] * direction
+        nodes[k, FT_NODES:] = centre + ro[:, None] * direction
+    heart = np.nonzero(has)[0]
+    weight = np.ones(nz)
+    for k in range(nz):
+        if k < heart.min() or k > heart.max():
+            gap = (heart.min() - k) if k < heart.min() else (k - heart.max())
+            weight[k] = max(0.0, 1.0 - gap * sz / OUTLINE_FADE_MM)
+    return {"x": nodes, "valid": has, "weight": weight}
+
+
+def _in_polygon(px, py, polygon):
+    """Even-odd test: which of the points (px, py) lie inside the closed polygon (M, 2)."""
+    inside = np.zeros(px.shape, dtype=bool)
+    x1, y1 = polygon[:, 0], polygon[:, 1]
+    x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
+    for a, b, c, d in zip(x1, y1, x2, y2):
+        crosses = ((b > py) != (d > py)) & (px < (c - a) * (py - b) / (d - b + 1e-12) + a)
+        inside ^= crosses
+    return inside
+
+
+def track_displacement(track, shape, sx, sy, direction, inverse=False):
+    """Displacement field (z, y, x, 3; mm, patient axes) from tracked outline points. Forward: on the ED
+    grid, ED -> phase; inverse=True: on the phase grid, phase -> ED. In every slice the movement of the points on the
+    two outlines is spread over the slice with a thin-plate spline, so the points move exactly as tracked,
+    sliding along the outline included. Outside the heart the movement fades away. Slices without a cavity
+    take the movement of the nearest slice with one (fading). There is no movement across slices."""
+    from scipy.interpolate import RBFInterpolator
+    from scipy.spatial import cKDTree
+    nz, ny, nx = shape
+    D = np.asarray(direction, dtype=np.float64).reshape(3, 3)
+    src, dst = (track["y"], track["x"]) if inverse else (track["x"], track["y"])
+    X, Y = np.meshgrid(np.arange(nx) * sx, np.arange(ny) * sy)
+    slice_fields = {}
+    for k in np.nonzero(track["valid"])[0]:
+        a, b = src[k], dst[k]
+        good = np.isfinite(a).all(axis=1) & np.isfinite(b).all(axis=1)
+        inner, outer = a[:FT_NODES], a[FT_NODES:]
+        gap = cKDTree(inner[good[:FT_NODES]]).query(outer)[0] if good[:FT_NODES].any() else np.full(FT_NODES, np.inf)
+        keep = good.copy()
+        keep[FT_NODES:] &= gap >= FT_MIN_NODE_GAP_MM
+        if keep.sum() < 6:
+            continue
+        nodes_a, values = a[keep], (b - a)[keep]
+        rbf = RBFInterpolator(nodes_a, values, kernel="thin_plate_spline", smoothing=0.05)
+        low = np.maximum(np.floor(nodes_a.min(axis=0) - 30.0) / np.array([sx, sy]), 0).astype(int)
+        high = np.minimum(np.ceil((nodes_a.max(axis=0) + 30.0) / np.array([sx, sy])).astype(int) + 1, [nx, ny])
+        xs, ys = X[low[1]:high[1], low[0]:high[0]], Y[low[1]:high[1], low[0]:high[0]]
+        pts = np.stack([xs.ravel(), ys.ravel()], axis=1)
+        move = rbf(pts)
+        ring = a[FT_NODES:][good[FT_NODES:]]
+        outside = ~_in_polygon(pts[:, 0], pts[:, 1], ring) if len(ring) >= 3 else np.ones(len(pts), bool)
+        dist = cKDTree(ring).query(pts)[0] if len(ring) else np.zeros(len(pts))
+        fade = np.where(outside, np.exp(-(dist / OUTLINE_FADE_MM) ** 2), 1.0)
+        move = move * fade[:, None]
+        full = np.zeros((ny, nx, 2))
+        full[low[1]:high[1], low[0]:high[0]] = move.reshape(xs.shape + (2,))
+        slice_fields[k] = full
+    if not slice_fields:
+        raise ValueError("no slice has enough tracked points")
+    have = np.array(sorted(slice_fields))
+    field = np.zeros((nz, ny, nx, 3), dtype=np.float32)
+    for k in range(nz):
+        weight = float(track["weight"][k])
+        if weight <= 0.0:
+            continue
+        if k in slice_fields:
+            ux, uy = slice_fields[k][..., 0], slice_fields[k][..., 1]
+        else:
+            near = have[np.argmin(np.abs(have - k))]
+            ux, uy = slice_fields[near][..., 0] * weight, slice_fields[near][..., 1] * weight
+        field[k] = (ux[..., None] * D[:, 0] + uy[..., None] * D[:, 1]).astype(np.float32)
+    return field
+
+
+def smooth_tracks(tracks, order, sigma):
+    """Smooth the tracked positions over the cardiac cycle (loop) like smooth_motions: median of 3 neighbouring
+    phases, then a Gaussian. tracks: {phase: track} for every phase including the reference (y = x)."""
+    if sigma <= 0.0 or len(order) < 3:
+        return tracks
+    stack = np.stack([np.asarray(tracks[p]["y"], dtype=np.float64) for p in order])
+    ok = np.isfinite(stack).all(axis=0)
+    filled = np.where(np.isfinite(stack), stack, 0.0)
+    filtered = median_filter(filled, size=(3, 1, 1, 1), mode="wrap")
+    filtered = gaussian_filter1d(filtered, float(sigma), axis=0, mode="wrap")
+    out = {p: dict(tracks[p]) for p in order}
+    for index, phase in enumerate(order):
+        out[phase]["y"] = np.where(ok, filtered[index], np.nan)
+    return out
+
+
+def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, window, snap, drift, progress=None):
+    """Follow the ED outline points through every phase and back to the ED image. images_of(phase) -> (slice, row,
+    column) grey values; masks_of(phase) -> (outer, inner). Returns ({phase: y (nz, M, 2) mm}, drift info)."""
+    sx, sy = spacing_xy
+    nz = ed["x"].shape[0]
+    start = phases.index(ref_phase)
+    order = phases[start:] + phases[:start]                   # ED, then the following phases around the cycle
+    sequence = order[1:] + [ref_phase]                        # ... and back to ED (closing the loop)
+    current = ed["x"].copy()
+    results = {}
+    previous_image = images_of(ref_phase)
+    n_ring = FT_NODES
+    min_area = np.pi * OUTLINE_MIN_RADIUS_MM ** 2
+    confidences = []
+    for n, phase in enumerate(sequence):
+        ctl.check()
+        if progress:
+            progress(n, len(sequence))
+        image = images_of(phase)
+        outer_m, inner_m = masks_of(phase)
+        moved = current.copy()
+        for k in np.nonzero(ed["valid"])[0]:
+            pts_px = current[k] / np.array([sx, sy])
+            new_px, conf = lk_track(previous_image[k], image[k], pts_px, window)
+            step = smooth_along_rings(new_px - pts_px, conf, n_ring)
+            moved[k] = (pts_px + step) * np.array([sx, sy])
+            confidences.append(float(np.median(conf)))
+            if snap:
+                has_cavity = inner_m[k].sum() * sx * sy >= min_area
+                if has_cavity:
+                    moved[k, :n_ring] = snap_to_outline(moved[k, :n_ring], signed_distance(inner_m[k], sx, sy), sx, sy)
+                if (outer_m[k] | inner_m[k]).any():
+                    moved[k, n_ring:] = snap_to_outline(moved[k, n_ring:],
+                                                        signed_distance(outer_m[k] | inner_m[k], sx, sy), sx, sy)
+        current = moved
+        previous_image = image
+        results[phase] = current.copy()
+    closing = results.pop(ref_phase)                           # where the points are after a whole cycle
+    drift_mm = np.linalg.norm(closing - ed["x"], axis=-1)
+    info = {"median_mm": float(np.nanmedian(drift_mm)), "largest_mm": float(np.nanmax(drift_mm)),
+            "confidence": float(np.median(confidences)) if confidences else 0.0, "corrected": bool(drift)}
+    if drift:
+        offset = closing - ed["x"]
+        total = len(sequence)
+        for index, phase in enumerate(order[1:], start=1):
+            results[phase] = results[phase] - offset * (index / total)
+            if snap:
+                outer_m, inner_m = masks_of(phase)
+                for k in np.nonzero(ed["valid"])[0]:
+                    if inner_m[k].sum() * sx * sy >= min_area:
+                        results[phase][k, :n_ring] = snap_to_outline(
+                            results[phase][k, :n_ring], signed_distance(inner_m[k], sx, sy), sx, sy)
+                    if (outer_m[k] | inner_m[k]).any():
+                        results[phase][k, n_ring:] = snap_to_outline(
+                            results[phase][k, n_ring:], signed_distance(outer_m[k] | inner_m[k], sx, sy), sx, sy)
+    return results, info
 
 
 def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_existing=True,
-                     keep_wall_volume=True, max_overlap_loss=0.05, time_smoothing=1.0):
-    """Contour polar mapping of the left ventricle: ED (reference) -> every other phase, forward and inverse,
+                     keep_wall_volume=True, max_overlap_loss=0.05, time_smoothing=1.0,
+                     method=METHOD_POLAR, ft_snap=True, ft_drift=True, ft_window=9):
+    """Displacement of the left ventricle: ED (reference) -> every other phase, forward and inverse,
     saved as lv_displacement.npz in every phase folder.
+
+    method: METHOD_POLAR (contour polar mapping, from the outlines only) or METHOD_FEATURE (the outlines are
+    tracked through the cine images). Feature tracking options: ft_snap puts the tracked points back onto
+    the outlines of the segmentation (only the position along the outline stays from the images), ft_drift
+    takes out the drift after one round of the cardiac cycle, ft_window is the size of the tracked patch (pixels).
 
     reference: the ED phase (None: the phase with the largest cavity).
     keep_wall_volume: correct the field so that the wall keeps its volume (incompressible muscle).
@@ -548,16 +863,23 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
         ctl.log("LV cavity volume by phase (mm^3):")
         for phase, volume, filtered in zip(phases, volumes, smooth):
             marker = "  <-- AUTO ED" if phase == ref_phase else ""
-            ctl.log(f"  Phase {phase:02d}: {volume:,.1f} (smoothed {filtered:,.1f}){marker}")
+            ctl.log(f"  Phase {phase + 1:02d}: {volume:,.1f} (smoothed {filtered:,.1f}){marker}")
     if ref_phase not in phases:
-        raise ValueError(f"Reference phase {ref_phase} is not available for the {name} result.")
-    ctl.log(f"LV end-diastolic reference phase: {ref_phase:02d}")
+        raise ValueError(f"Reference phase {ref_phase + 1} is not available for the {name} result.")
+    ctl.log(f"LV end-diastolic reference phase: {ref_phase + 1:02d}")
 
     ctl.log(f"Displacement.py version {METHOD_VERSION}, loaded from {Path(__file__).resolve()}")
     volume_text = "yes" if keep_wall_volume else "NO"
     if keep_wall_volume and max_overlap_loss is not None:
         volume_text += f" (largest overlap loss allowed {float(max_overlap_loss):.2f})"
-    ctl.log("Settings: Contour polar mapping; "
+    if method not in METHOD_NAMES:
+        raise ValueError(f"Unknown displacement method {method!r}")
+    ft_window = int(ft_window) | 1                               # odd patch size
+    method_text = METHOD_NAMES[method]
+    if method == METHOD_FEATURE:
+        method_text += (f" (patch {ft_window} px; outlines kept: {'yes' if ft_snap else 'no'}; "
+                        f"drift taken out: {'yes' if ft_drift else 'no'})")
+    ctl.log(f"Settings: {method_text}; "
             f"smoothing over time: {'NO' if time_smoothing <= 0 else f'{time_smoothing:g} phases'}; "
             f"wall volume kept constant: {volume_text}")
 
@@ -567,7 +889,7 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
             ref_index = phases.index(ref_phase)
             ctl.log("LV wall volume of the segmentation by phase (mm^3, % of the ED value):")
             for phase, value in zip(phases, wall_mm3):
-                ctl.log(f"  Phase {phase:02d}: {value:,.1f} ({100.0 * value / max(wall_mm3[ref_index], 1e-9):.0f} %)")
+                ctl.log(f"  Phase {phase + 1:02d}: {value:,.1f} ({100.0 * value / max(wall_mm3[ref_index], 1e-9):.0f} %)")
             ctl.log("  (a muscle volume that changes a lot between phases means the wall segmentation is not "
                     "consistent, or that muscle moves through the slices)")
     except Exception as error:  # noqa: BLE001
@@ -604,14 +926,16 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
     digest = hashlib.sha1()
     digest.update(f"ref{ref_phase}".encode())
     for p in phases:
-        digest.update(f"{p}|{content_hash(grid_dir / f'Phase_{p:02d}' / seg_file)}".encode())
+        digest.update(f"{p}|{content_hash(grid_dir / f'Phase_{p + 1:02d}' / seg_file)}".encode())
     sig = "v3:" + digest.hexdigest()
 
     meta = dict(reference_phase=np.int32(ref_phase), method_version=np.int32(METHOD_VERSION),
                 wall_volume_kept=np.bool_(bool(keep_wall_volume)),
                 max_overlap_loss=np.float64(-1.0 if max_overlap_loss is None else float(max_overlap_loss)),
                 time_smoothing=np.float64(time_smoothing), has_inverse=np.bool_(compute_inverse),
-                register_on=np.asarray(REGISTER_OUTLINE), source_signature=np.asarray(sig))
+                register_on=np.asarray(method), ft_snap=np.bool_(bool(ft_snap)),
+                ft_drift=np.bool_(bool(ft_drift)), ft_window=np.int32(ft_window),
+                source_signature=np.asarray(sig))
 
     def stale_reason(path):
         """None when the file is up to date, otherwise why it has to be computed again."""
@@ -630,7 +954,12 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
                 if not (np.allclose(d["spacing"], spacing) and np.allclose(d["origin"], origin)):
                     return "image grid differs from the stored one"
                 if int(d["reference_phase"]) != ref_phase:
-                    return f"stored reference phase is {int(d['reference_phase']):02d}, now {ref_phase:02d}"
+                    return f"stored reference phase is {int(d['reference_phase']) + 1:02d}, now {ref_phase + 1:02d}"
+                if str(d["register_on"]) != method:
+                    return "the displacement method changed"
+                if method == METHOD_FEATURE and (bool(d["ft_snap"]) != bool(ft_snap) or bool(d["ft_drift"]) != bool(ft_drift)
+                                                 or int(d["ft_window"]) != ft_window):
+                    return "a feature tracking setting changed"
                 if bool(d["wall_volume_kept"]) != bool(keep_wall_volume):
                     return "the wall volume setting changed"
                 wanted_limit = -1.0 if max_overlap_loss is None else float(max_overlap_loss)
@@ -644,17 +973,17 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
             return f"file could not be read ({error})"
         return None
 
-    out_paths = {p: grid_dir / f"Phase_{p:02d}" / out_name for p in phases}
+    out_paths = {p: grid_dir / f"Phase_{p + 1:02d}" / out_name for p in phases}
     todo = []
     for phase in phases:
         if phase == ref_phase:
             continue
         reason = stale_reason(out_paths[phase]) if skip_existing else "recomputing everything"
         if reason is None:
-            ctl.log(f"LV phase {phase:02d}: up to date, skipped")
+            ctl.log(f"LV phase {phase + 1:02d}: up to date, skipped")
         else:
             if skip_existing:
-                ctl.log(f"LV phase {phase:02d}: computing again ({reason})")
+                ctl.log(f"LV phase {phase + 1:02d}: computing again ({reason})")
             todo.append(phase)
 
     def write_reference():
@@ -667,7 +996,7 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
         np.savez_compressed(out_paths[ref_phase], displacement=zero, magnitude=np.zeros(shape, dtype=np.float32),
                             spacing=np.asarray(spacing), direction=np.asarray(direction),
                             origin=np.asarray(origin), **extra, **meta)
-        ctl.log(f"LV phase {ref_phase:02d}: reference (zero displacement)")
+        ctl.log(f"LV phase {ref_phase + 1:02d}: reference (zero displacement)")
 
     write_reference()
     if not todo:
@@ -675,24 +1004,110 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
         ctl.log("\nEverything is up to date.")
         return {"reference": ref_phase, "references": {structure: ref_phase}}
 
-    # ---- pass 1: the outline movement of every phase (cheap), then the smoothing over time ----
+    # ---- pass 1: the movement of every phase (outlines or tracked points), then the smoothing over time ----
     flagged, all_stats = [], []
     total = len(phases) + len(todo)
-    motions = {ref_phase: outline_motion(ed_inner, ed_outer, ed_inner, ed_outer, sx, sy, sz)}
-    for n, phase in enumerate(phases):
-        ctl.check()
-        ctl.progress(n, total)
+    masks_cache = {ref_phase: (ed_outer, ed_inner)}
+
+    def masks_of(phase):
+        if phase not in masks_cache:
+            masks_cache.clear()
+            masks_cache[ref_phase] = (ed_outer, ed_inner)
+            masks_cache[phase] = segmentation_masks(grid_dir, phase, structure)
+        return masks_cache[phase]
+
+    for n, phase in enumerate(phases):                 # every phase must lie on the grid of the reference
         if phase == ref_phase:
             continue
+        ctl.check()
         moving = load_geometry(grid_dir, phase, seg_file)
         m_spacing, m_direction, m_origin = geometry_from_coordinate_grids(moving["x"], moving["y"], moving["z"])
         if not (np.allclose(m_spacing, spacing, atol=1e-3) and np.allclose(m_direction, direction, atol=1e-3)
                 and np.allclose(m_origin, origin, atol=1e-2) and np.shape(moving["x"]) == shape):
-            raise ValueError(f"Phase {phase:02d} lies on a different image grid than the reference phase "
-                             f"{ref_phase:02d}; the contour polar mapping needs the same grid in every phase.")
-        outer, inner = segmentation_masks(grid_dir, phase, structure)
-        motions[phase] = outline_motion(ed_inner, ed_outer, inner, outer, sx, sy, sz)
-    smoothed = smooth_motions(motions, phases, time_smoothing)
+            raise ValueError(f"Phase {phase + 1:02d} lies on a different image grid than the reference phase "
+                             f"{ref_phase + 1:02d}; the displacement needs the same grid in every phase.")
+
+    if method == METHOD_FEATURE:
+        ed_pts = ed_nodes(ed_inner, ed_outer, sx, sy, sz)
+        sources = {p: load_geometry(grid_dir, p, seg_file)["source_files"] for p in phases}
+        missing = [p for p in phases if len(sources[p]) != shape[0]]
+        if missing:
+            raise ValueError("Feature tracking needs the DICOM files of every slice, but the segmentation of phase "
+                             f"{missing[0] + 1:02d} does not list {shape[0]} image files. Run Segment again on the "
+                             "current files, or use polar mapping.")
+        image_state = {}
+
+        def images_of(phase):
+            if phase not in image_state:
+                image_state.clear()
+                try:
+                    volume = read_cine_volume(sources[phase])
+                except Exception as error:  # noqa: BLE001
+                    raise ValueError(f"Feature tracking could not read the images of phase {phase + 1:02d}: {error}. "
+                                     "The DICOM files must still be where Segment found them.") from error
+                if volume.shape != tuple(shape):
+                    raise ValueError(f"The images of phase {phase + 1:02d} have shape {volume.shape}, the segmentation "
+                                     f"{tuple(shape)}.")
+                image_state[phase] = volume
+            return image_state[phase]
+
+        ctl.log("Following the ED outline points through the cine images (all phases, then back to ED) ...")
+        positions, drift = track_cycle(
+            ctl, phases, ref_phase, ed_pts, images_of, masks_of, (sx, sy), ft_window, bool(ft_snap), bool(ft_drift),
+            progress=lambda i, n_total: ctl.progress(int(len(phases) * i / max(n_total, 1)), total))
+        ctl.log(f"  tracking confidence (median over the patches): {drift['confidence']:.2f}; "
+                f"after one full cycle the points were off by median {drift['median_mm']:.2f} mm, "
+                f"largest {drift['largest_mm']:.2f} mm"
+                + (" (taken out)" if drift["corrected"] else " (NOT taken out)"))
+        if drift["median_mm"] > 1.5 and not drift["corrected"]:
+            ctl.log("  note: the points did not return to their start; switch on 'take out the drift'")
+        tracks = {p: dict(x=ed_pts["x"], y=positions[p] if p != ref_phase else ed_pts["x"].copy(),
+                          valid=ed_pts["valid"], weight=ed_pts["weight"]) for p in phases}
+        tracks_smooth = smooth_tracks(tracks, phases, time_smoothing)
+        tracks_smooth[ref_phase]["y"] = ed_pts["x"].copy()                 # ED stays as it is
+
+        def make_plain(phase):
+            return track_displacement(tracks[phase], shape, sx, sy, direction)
+
+        def make_smooth(phase):
+            return make_plain(phase) if time_smoothing <= 0 else track_displacement(
+                tracks_smooth[phase], shape, sx, sy, direction)
+
+        def make_inverse(phase):
+            return track_displacement(tracks_smooth[phase], shape, sx, sy, direction, inverse=True)
+
+        def slices_text(phase):
+            return ""
+    else:
+        motions = {ref_phase: outline_motion(ed_inner, ed_outer, ed_inner, ed_outer, sx, sy, sz)}
+        for n, phase in enumerate(phases):
+            ctl.check()
+            ctl.progress(n, total)
+            if phase == ref_phase:
+                continue
+            outer, inner = masks_of(phase)
+            motions[phase] = outline_motion(ed_inner, ed_outer, inner, outer, sx, sy, sz)
+        smoothed = smooth_motions(motions, phases, time_smoothing)
+
+        def make_plain(phase):
+            return outline_displacement(motions[phase], shape, sx, sy, direction)
+
+        def make_smooth(phase):
+            return make_plain(phase) if time_smoothing <= 0 else outline_displacement(
+                smoothed[phase], shape, sx, sy, direction)
+
+        def make_inverse(phase):
+            return outline_displacement(smoothed[phase], shape, sx, sy, direction, inverse=True)
+
+        def slices_text(phase):
+            motion = smoothed[phase]
+            n_used, n_all = int(motion["used"].sum()), len(motion["used"])
+            return (f"  slices with a cavity outline in both phases: {n_used} of {n_all}"
+                    + ("" if n_used == int(np.count_nonzero(ed_inner.any(axis=(1, 2))))
+                       else " (the others of the heart are filled in from their neighbours)"))
+
+    steps_text = " and ".join(([] if time_smoothing <= 0 else ["smoothing over time"])
+                              + (["wall volume correction"] if keep_wall_volume else []))
 
     def check_fit(field, phase, phase_masks, before_field=None, extras=None):
         """Log how well the field maps the ED segmentation onto this phase's segmentation; remember
@@ -703,13 +1118,13 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
             before = None
             if before_field is not None:
                 before = registration_quality(before_field, ed_masks, phase_masks, spacing, direction)
-            ctl.log(quality_text(q, before))
+            ctl.log(quality_text(q, before, steps_text))
             if q["max_shift_mm"] > 20.0:
-                ctl.log(f"  note: the heart moves by {q['max_shift_mm']:.0f} mm in slice {q.get('shift_slice', 0)}; "
-                        f"look at that slice in the 2D Viewer (phase {ref_phase:02d} against {phase:02d}): "
+                ctl.log(f"  note: the heart moves by {q['max_shift_mm']:.0f} mm in slice {q.get('shift_slice', 0) + 1}; "
+                        f"look at that slice in the 2D Viewer (phase {ref_phase + 1:02d} against {phase + 1:02d}): "
                         "a changing segmentation at the end of the stack looks like movement")
             if not (q["dice_cavity"] >= 0.90 and q["dice_outer"] >= 0.90 and q["folded_pct"] <= 1.0):
-                flagged.append(f"phase {phase:02d}: cavity {q['dice_cavity']:.2f}, "
+                flagged.append(f"phase {phase + 1:02d}: cavity {q['dice_cavity']:.2f}, "
                                f"outer {q['dice_outer']:.2f}, folded {q['folded_pct']:.1f} %")
             voxel = float(np.prod(np.asarray(spacing, dtype=np.float64)))
             inner_ph = np.asarray(phase_masks[1], bool)
@@ -736,16 +1151,11 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
         ctl.check()
         ctl.progress(len(phases) + n, total)
         out_path = out_paths[phase]
-        ctl.log(f"Following the outlines from reference phase {ref_phase:02d} -> phase {phase:02d} "
-                "(LV), slice by slice")
-        phase_masks = segmentation_masks(grid_dir, phase, structure)
-        motion = smoothed[phase]
-        n_used, n_all = int(motion["used"].sum()), len(motion["used"])
-        message = (f"  slices with a cavity outline in both phases: {n_used} of {n_all}"
-                   + ("" if n_used == int(np.count_nonzero(ed_inner.any(axis=(1, 2))))
-                      else " (the others of the heart are filled in from their neighbours)"))
-        plain_field = outline_displacement(motions[phase], shape, sx, sy, direction)   # no smoothing, no correction
-        field = plain_field if time_smoothing <= 0 else outline_displacement(motion, shape, sx, sy, direction)
+        ctl.log(f"Computing the field reference phase {ref_phase + 1:02d} -> phase {phase + 1:02d} (LV), slice by slice")
+        phase_masks = masks_of(phase)
+        message = slices_text(phase)
+        plain_field = make_plain(phase)                  # no smoothing, no correction
+        field = make_smooth(phase)
         extras = {}
         if keep_wall_volume:
             try:
@@ -764,7 +1174,7 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
                               wall_det_hist_before=list(qb["wall_det_hist"]))
             except Exception as error:  # noqa: BLE001
                 ctl.log(f"  wall volume correction skipped ({error})")
-        stats = check_fit(field, phase, phase_masks, plain_field, extras)
+        stats = check_fit(field, phase, phase_masks, plain_field if steps_text else None, extras)
         if stats:
             all_stats.append(stats)
         magnitude = np.linalg.norm(field, axis=-1).astype(np.float32)
@@ -775,8 +1185,8 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
         message += f"; forward max={float(np.nanmax(magnitude)):.2f} mm"
         if compute_inverse:
             ctl.check()
-            # x_phase -> x_ED on the same grid (the viewer negates it to show ED->phase)
-            inverse_field = outline_displacement(motion, shape, sx, sy, direction, inverse=True)
+            # x_phase -> x_ED on the phase grid (the viewer negates it to show ED->phase)
+            inverse_field = make_inverse(phase)
             if keep_wall_volume:
                 try:
                     inverse_field = enforce_wall_volume(inverse_field, phase_masks, ed_masks, spacing, direction,
@@ -839,9 +1249,7 @@ def load_statistics(grid_dir, structure):
 
 SCALAR_STATS = ("phase", "structure", "reference_phase", "cavity_overlap", "outer_overlap", "folded_pct",
                 "max_shift_mm", "wall_volume_change_pct", "wall_mask_mm3", "cavity_mask_mm3",
-                "start_cavity_overlap", "start_outer_overlap", "volume_scale",
-                "volume_limited_by", "volume_change_before_pct", "cavity_overlap_before_volume",
-                "outer_overlap_before_volume")
+                "volume_scale", "volume_limited_by")
 
 
 def has_statistics(grid_dir, structure):
@@ -871,7 +1279,11 @@ def write_statistics_csv(stats_by_structure, path):
         writer.writerow(SCALAR_STATS)
         for rows in stats_by_structure.values():
             for row in rows:
-                writer.writerow([row.get(key, "") if row.get(key) is not None else "" for key in SCALAR_STATS])
+                values = [row.get(key, "") if row.get(key) is not None else "" for key in SCALAR_STATS]
+                for name in ("phase", "reference_phase"):            # phases are counted from 1, like everywhere else
+                    if values[SCALAR_STATS.index(name)] != "":
+                        values[SCALAR_STATS.index(name)] = int(values[SCALAR_STATS.index(name)]) + 1
+                writer.writerow(values)
 
 
 # the short description shown when the mouse rests over a chart: (row, column) -> text
@@ -881,17 +1293,16 @@ PANEL_HELP = {
     (0, 1): "The same overlap values as a histogram: how many phases fall in each overlap range.\n"
             "A narrow bar group near 1 is good; a tail to the left shows a few badly matched phases.",
     (0, 2): "Wall volume change of the field, per phase (median over the wall).\n"
-            "Muscle is nearly incompressible, so this should stay close to 0 %. Light: before the wall volume "
-            "correction, dark: final.",
+            "Muscle is nearly incompressible, so this should stay close to 0 %.",
     (0, 3): "The wall volume change values as a histogram over the phases.\n"
-            "Dark: final, light: before the correction. After the correction the bars should sit around 0 %.",
+            "The bars should sit around 0 %.",
     (1, 0): "Largest single shift of any point inside the heart, per phase, in mm.\n"
             "Smooth curves are expected. Sharp spikes can point to a badly matched region in that phase.",
     (1, 1): "The largest-shift values as a histogram: how many phases have a largest shift of a given size.\n"
             "Isolated bars far to the right are the spikes seen in the line chart.",
     (1, 2): "Volume change of single wall points, all phases pooled.\n"
             "Determinant 1 = no change, 0.5 = squeezed to half, 2 = doubled. A narrow peak at 1 means the "
-            "field is locally volume-preserving. Dark: final, light: before the correction.",
+            "field is locally volume-preserving.",
     (1, 3): "The same wall point volume changes, but only for end-systole (the phase with the smallest cavity).\n"
             "This is the moment that matters most for radial strain; the spread is usually widest here.",
     (2, 0): "Folding of the field, per phase: share of the heart volume where the field folds onto itself.\n"
@@ -899,10 +1310,7 @@ PANEL_HELP = {
     (2, 1): "How much of the wall volume correction could be used, per phase.\n"
             "100 % = the full correction was applied. Less means the folding check or the overlap limit "
             "held it back in that phase.",
-    (2, 2): "Overlap lost compared with the plain polar mapping (before the smoothing over time and the wall volume "
-            "correction), per phase.\nDice of the plain mapping minus Dice of the final field. Dark: cavity, "
-            "light: wall + cavity. Negative values mean the final field fits better.",
-    (2, 3): "Volume of your segmentation masks by phase, in % of the reference phase.\n"
+    (2, 2): "Volume of your segmentation masks by phase, in % of the reference phase.\n"
             "Dark: wall, light: cavity. If the wall changes a lot here, a constant wall volume in the field "
             "cannot match your masks everywhere.",
 }
@@ -910,7 +1318,7 @@ PANEL_HELP = {
 
 def statistics_figure(stats_by_structure, title="Displacement statistics"):
     """Line charts per phase and histograms of the statistics of the displacement run, as a matplotlib
-    Figure (12 panels). stats_by_structure: {'lv': [row, ...], 'rv': [...]} from load_statistics.
+    Figure (11 panels). stats_by_structure: {'lv': [row, ...], 'rv': [...]} from load_statistics.
     Phases are shown from 1, like in the viewers. Raises ImportError when matplotlib is missing."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -953,8 +1361,8 @@ def statistics_figure(stats_by_structure, title="Displacement statistics"):
     # row 1
     lines(axes[0, 0], "Overlap with the segmentation\ndark: cavity, light: wall + cavity",
           [("cavity_overlap", "dark", "cavity"), ("outer_overlap", "light", "wall + cavity")], "Dice overlap (1 = perfect)", mark=0.90)
-    lines(axes[0, 2], "Wall volume change of the field\nlight: before the correction, dark: final",
-          [("volume_change_before_pct", "light", "before"), ("wall_volume_change_pct", "dark", "final")],
+    lines(axes[0, 2], "Wall volume change of the field",
+          [("wall_volume_change_pct", "dark", "wall volume change")],
           "Median volume change of the wall (%)", zero=0.0)
     lines(axes[2, 0], "Folding of the field", [("folded_pct", "dark", "folded")], "Heart volume that is folded (%)", zero=0.0)
     # row 2
@@ -966,15 +1374,12 @@ def statistics_figure(stats_by_structure, title="Displacement statistics"):
     saved = dict(stats_by_structure)
     lines(axes[2, 1], "Share of the wall volume correction that could be used",
           [("volume_pct", "dark", "wall volume correction")], "Share used (%)", data=scale_rows)
-    cost_rows = {}
-    for structure, rows in saved.items():
-        cost_rows[structure] = [dict(r, cost_cavity=None if r.get("start_cavity_overlap") is None
-                                     else r["start_cavity_overlap"] - r["cavity_overlap"],
-                                     cost_outer=None if r.get("start_outer_overlap") is None
-                                     else r["start_outer_overlap"] - r["outer_overlap"]) for r in rows]
-    lines(axes[2, 2], "Overlap lost compared with the plain polar mapping\ndark: cavity, light: wall + cavity",
-          [("cost_cavity", "dark", "cavity"), ("cost_outer", "light", "wall + cavity")], "Dice plain - final", zero=0.0,
-          data=cost_rows)
+    # the bottom row has three charts: standard size, centred (the fourth slot stays empty)
+    half_column = 0.5 * (axes[2, 1].get_position().x0 - axes[2, 0].get_position().x0)
+    axes[2, 3].remove()
+    for ax in axes[2, :3]:
+        box = ax.get_position()
+        ax.set_position([box.x0 + half_column, box.y0, box.width, box.height])
     # row 3: volumes of the segmentation and histograms over the phases
     rel_rows = {}
     for structure, rows in saved.items():
@@ -983,7 +1388,7 @@ def statistics_figure(stats_by_structure, title="Displacement statistics"):
         cav0 = max((r["cavity_mask_mm3"] for r in rows), default=1.0) if ref is None else ref["cavity_mask_mm3"]
         rel_rows[structure] = [dict(r, wall_rel=100.0 * r["wall_mask_mm3"] / max(wall0, 1e-9),
                                     cavity_rel=100.0 * r["cavity_mask_mm3"] / max(cav0, 1e-9)) for r in rows]
-    lines(axes[2, 3], "Volume of the segmentation\ndark: wall, light: cavity (reference phase = 100 %)",
+    lines(axes[2, 2], "Volume of the segmentation\ndark: wall, light: cavity (reference phase = 100 %)",
           [("wall_rel", "dark", "wall"), ("cavity_rel", "light", "cavity")], "% of the value at the reference phase",
           mark=100.0, data=rel_rows)
 
@@ -1031,8 +1436,8 @@ def statistics_figure(stats_by_structure, title="Displacement statistics"):
     phase_hist(axes[0, 1], "Spread of the overlap over the phases\ndark: cavity, light: wall + cavity",
                [("cavity_overlap", "cavity", None), ("outer_overlap", "wall + cavity", "dash")],
                "Dice overlap", np.linspace(0.5, 1.0, 26))
-    phase_hist(axes[0, 3], "Spread of the wall volume change over the phases\ndark: final, light: before the correction",
-               [("wall_volume_change_pct", "final", None), ("volume_change_before_pct", "before", "dash")],
+    phase_hist(axes[0, 3], "Spread of the wall volume change over the phases",
+               [("wall_volume_change_pct", "wall volume change", None)],
                "Median volume change of the wall (%)", np.linspace(-60, 30, 31))
     # row 4: voxel level
     edges = JACOBIAN_EDGES
@@ -1044,28 +1449,22 @@ def statistics_figure(stats_by_structure, title="Displacement statistics"):
         ax.set_ylabel("Share of the wall points (%)", fontsize=9)
         ax.grid(alpha=0.25)
         for structure, rows in saved.items():
-            after, before = pick(rows)
-            if after is not None and after.sum() > 0:                 # filled bars behind, outline in front
+            after = pick(rows)
+            if after is not None and after.sum() > 0:
                 ax.bar(centres, 100.0 * after / after.sum(), width=edges[1] - edges[0], color=shade(structure, False),
-                       label=(f"{names.get(structure, structure)} " if many else "") + "final")
-            if before is not None and before.sum() > 0:
-                ax.step(centres, 100.0 * before / before.sum(), where="mid", color=shade(structure, True), lw=2.0,
-                        label=(f"{names.get(structure, structure)} " if many else "") + "before the correction")
+                       label=(f"{names.get(structure, structure)} " if many else "") + "wall points")
         ax.axvline(1.0, color="#bbbbbb", lw=0.8)
         if ax.get_legend_handles_labels()[0]:
             ax.legend(fontsize=8, frameon=False)
 
     def pooled(rows):
-        after = np.sum([r["wall_det_hist"] for r in rows if r.get("wall_det_hist")], axis=0) if rows else None
-        have = [r["wall_det_hist_before"] for r in rows if r.get("wall_det_hist_before")]
-        return after, (np.sum(have, axis=0) if have else None)
+        return np.sum([r["wall_det_hist"] for r in rows if r.get("wall_det_hist")], axis=0) if rows else None
 
     def end_systole(rows):
         row = min(rows, key=lambda r: r["cavity_mask_mm3"]) if rows else None
         if row is None:
-            return None, None
-        return (np.asarray(row["wall_det_hist"]) if row.get("wall_det_hist") else None,
-                np.asarray(row["wall_det_hist_before"]) if row.get("wall_det_hist_before") else None)
+            return None
+        return np.asarray(row["wall_det_hist"]) if row.get("wall_det_hist") else None
 
     jacobian_panel(axes[1, 2], "Volume change of the wall, all phases together", pooled)
     jacobian_panel(axes[1, 3], "Volume change of the wall at end-systole\n(the phase with the smallest cavity)", end_systole)
@@ -1181,7 +1580,7 @@ class DisplacementTab(TaskTab):
             ctx, "Compute the CMRI Displacement Data",
             # rich text; div blocks (unlike p) add no spacing around the bullet list
             "<div>Computes displacement measures for the left ventricle from the cavity and outer outlines "
-            "of the segmentation (contour polar mapping, no image registration):</div>"
+            "of the segmentation (polar mapping from the outlines, or feature tracking through the cine images):</div>"
             "<ul style=\"margin-top: 0px; margin-bottom: 0px;\">"
             "<li>A forward projection of the end-diastolic (ED) phase to the current phase field "
             "on the ED grid, and</li>"
@@ -1202,10 +1601,47 @@ class DisplacementTab(TaskTab):
         self.auto_check.setChecked(True)
         self.form.addRow(self.auto_check)
         self.ref_spin = QSpinBox()
-        self.ref_spin.setRange(0, 999)
+        self.ref_spin.setRange(1, 1000)       # phases are counted from 1, like in the viewers
         self.ref_spin.setEnabled(False)
         self.auto_check.toggled.connect(lambda on: self.ref_spin.setEnabled(not on))
         self.form.addRow("Reference phase (if not automatic)", self.ref_spin)
+        self.method_combo = QComboBox()
+        self.method_combo.addItem("Polar mapping", METHOD_POLAR)
+        self.method_combo.addItem("Feature tracking", METHOD_FEATURE)
+        method_tip = ("Polar mapping: uses only the outlines of your segmentation. Every point keeps its direction "
+                      "from the cavity centre and is moved along that line so the outlines of the two phases "
+                      "match. Fast, needs no images, fits your outlines exactly, but cannot see sliding along "
+                      "the wall.\n"
+                      "Feature tracking: follows the ED outline points through the cine images (small patches of "
+                      "grey values, phase to phase, back to the ED image). Sees movement along the wall, but cine "
+                      "images have almost no pattern inside the muscle, so it mostly follows the edges; radial "
+                      "strain stays the weak value. Needs the DICOM files where Segment found them.")
+        self.method_combo.setToolTip(method_tip)
+        self.form.addRow("Displacement method", self.method_combo)
+        self.form.labelForField(self.method_combo).setToolTip(method_tip)
+        self.ft_snap_check = QCheckBox("Feature tracking: keep the tracked points on your segmentation outlines")
+        self.ft_snap_check.setChecked(True)
+        self.ft_snap_check.setToolTip("After every step the tracked points are put back onto the outline of that "
+                                      "phase: only the position ALONG the outline comes from the images. Recommended: "
+                                      "the images alone drift away from the outlines.")
+        self.form.addRow(self.ft_snap_check)
+        self.ft_drift_check = QCheckBox("Feature tracking: take out the drift after one full cycle")
+        self.ft_drift_check.setChecked(True)
+        self.ft_drift_check.setToolTip("The points are followed through all phases and back to the ED image. They "
+                                       "should end where they started; the difference is taken out, spread evenly "
+                                       "over the cycle.")
+        self.form.addRow(self.ft_drift_check)
+        self.ft_window_spin = QSpinBox()
+        self.ft_window_spin.setRange(5, 25)
+        self.ft_window_spin.setSingleStep(2)
+        self.ft_window_spin.setValue(9)
+        window_tip = ("Feature tracking: size of the image patch around each point, in pixels (odd). Small patches "
+                      "follow detail but get lost on flat areas; large patches are steadier but blur the movement.")
+        self.ft_window_spin.setToolTip(window_tip)
+        self.form.addRow("Feature tracking: patch size (pixels)", self.ft_window_spin)
+        self.form.labelForField(self.ft_window_spin).setToolTip(window_tip)
+        self.method_combo.currentIndexChanged.connect(lambda *_: self._sync_method())
+        self._sync_method()
         self.time_spin = QDoubleSpinBox()
         self.time_spin.setRange(0.0, TIME_SMOOTHING_MAX)
         self.time_spin.setSingleStep(0.25)
@@ -1223,7 +1659,7 @@ class DisplacementTab(TaskTab):
         self.volume_check = QCheckBox("Keep the wall volume constant (incompressible muscle; recommended)")
         self.volume_check.setChecked(True)
         self.volume_check.setToolTip(
-            "Heart muscle hardly changes its volume. The plain polar mapping stretches the wall evenly between "
+            "Heart muscle hardly changes its volume. The plain mapping can stretch the wall unevenly between "
             "the two outlines, so the wall volume of the field drifts from phase to phase. After the mapping the "
             "field is corrected so that the volume of the wall stays the same: where the wall shortens around "
             "the ring it thickens. The cavity is not constrained. The log shows the wall volume change before "
@@ -1254,9 +1690,6 @@ class DisplacementTab(TaskTab):
         self._stat_dialogs = []
         self._place_stats_button()
         self.update_stats_button()
-        self.inverse_check = QCheckBox("Also compute inverse fields (needed to colour the actual phase mesh; doubles run time)")
-        self.inverse_check.setChecked(True)
-        self.form.addRow(self.inverse_check)
         self.skip_check = QCheckBox("Skip phases already computed with identical settings")
         self.skip_check.setChecked(True)
         self.form.addRow(self.skip_check)
@@ -1289,6 +1722,12 @@ class DisplacementTab(TaskTab):
                 found = True
                 break
         button.setEnabled(found)
+
+    def _sync_method(self):
+        """The feature tracking options only matter for feature tracking."""
+        feature = self.method_combo.currentData() == METHOD_FEATURE
+        for widget in (self.ft_snap_check, self.ft_drift_check, self.ft_window_spin):
+            widget.setEnabled(feature)
 
     def _sync_overlap_limit(self):
         """The overlap limit belongs to the wall volume correction."""
@@ -1372,11 +1811,13 @@ class DisplacementTab(TaskTab):
                     f"No left-ventricle phases found for {slot_name(self.ctx, key)} in:\n{folder}\n\n"
                     "Run Segment (LV) first, or check the folders on the Setup tab.")
             folders.append((key, folder))
-        settings = (None if self.auto_check.isChecked() else self.ref_spin.value(),
-                    self.inverse_check.isChecked(), self.skip_check.isChecked(),
+        settings = (None if self.auto_check.isChecked() else self.ref_spin.value() - 1,
+                    True, self.skip_check.isChecked(),     # inverse fields: always computed
                     self.volume_check.isChecked(),
                     (None if self.overlap_spin.value() >= 1.0 else float(self.overlap_spin.value())),
-                    float(self.time_spin.value()))
+                    float(self.time_spin.value()),
+                    str(self.method_combo.currentData()), self.ft_snap_check.isChecked(),
+                    self.ft_drift_check.isChecked(), int(self.ft_window_spin.value()))
 
         def job(ctl):
             summary = {}
