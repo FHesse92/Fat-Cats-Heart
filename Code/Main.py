@@ -10,7 +10,7 @@ Keep these six files in ONE folder:
     Main.py                   this file: window, Setup tab, shared helpers
     Reorganise.py             re-organise raw CMRI DICOM
     Segment.py                FCN / CineMA / PULSE segmentation -> LV_3D_Grid
-    Displacement.py           Demons displacement
+    Displacement.py           contour polar mapping displacement (LV)
     2DViewer.py               2D Viewer: DICOM vs segmentation, side by side
     3DViewer.py               3D Viewer: SDF mesh, displacement / strain
 
