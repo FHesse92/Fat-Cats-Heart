@@ -127,7 +127,7 @@ STRUCTURE_FILES = {
 }
 
 REGISTER_OUTLINE = "outline"       # stored in the files (the 3D Viewer shows it as the method name)
-METHOD_VERSION = 8                 # 8: polar mapping or feature tracking, smoothing over time, wall volume correction
+METHOD_VERSION = 10                # 10: feature tracking with high quality mode (direct matching, smooth motion model)
 
 def load_geometry(grid_dir, phase, filename):
     """Coordinate grids (and the DICOM file names) stored in one phase's segmentation file."""
@@ -544,7 +544,17 @@ def quality_text(q, before=None, steps=""):
 METHOD_POLAR, METHOD_FEATURE = "outline", "feature"
 METHOD_NAMES = {METHOD_POLAR: "Polar mapping", METHOD_FEATURE: "Feature tracking"}
 FT_NODES = 120               # points on each outline (cavity and outer) per slice
-FT_RING_SIGMA = 3.0          # smoothing of the movement along an outline, in points
+FT_RING_SIGMA = 3.0          # smoothing of the radial (across the outline) movement along an outline, in points
+FT_SMOOTH_DEGREES = 20.0     # default smoothing of the movement ALONG the outline (degrees around the heart)
+FT_SMOOTH_SLICES = 1.0       # ... and, with it, between neighbouring slices (in slices)
+FT_LOST_MM = 3.0             # a point whose step differs this much from its neighbours' is treated as lost
+FT_DIRECT_MAX_MM = 2.0       # direct matching to ED may move a point at most this far from the step-by-step result
+FT_BACK_PX = 0.5             # forward-backward matching error (pixels) that halves the trust in a direct match
+FT_TIME_HARMONICS = 4        # the circumferential movement over the cardiac cycle: periodic curve of this order
+QUALITY_STANDARD, QUALITY_MODEL, QUALITY_HIGH = "standard", "model", "high"
+QUALITY_NAMES = {QUALITY_STANDARD: "Standard (step by step, smoothed)",
+                 QUALITY_MODEL: "Smooth motion model (recommended)",
+                 QUALITY_HIGH: "Smooth motion model + direct matching to ED (experimental, slower)"}
 FT_LEVELS, FT_ITERATIONS = 2, 6
 FT_MAX_STEP_PX = 2.0         # largest change of one Lucas-Kanade iteration (pixels)
 FT_MIN_NODE_GAP_MM = 0.6     # outer points closer than this to a cavity point are left out of the field (no wall there)
@@ -573,11 +583,11 @@ def _shrink(image):
     return gaussian_filter(image, 1.0)[::2, ::2]
 
 
-def lk_track(image0, image1, points, window=9, levels=FT_LEVELS, iterations=FT_ITERATIONS):
+def lk_track(image0, image1, points, window=9, levels=FT_LEVELS, iterations=FT_ITERATIONS, initial=None):
     """Follow `points` (pixels: column, row; array (M, 2)) from image0 to image1 with a pyramidal, windowed
     Lucas-Kanade tracker (Gaussian weighted patch of window x window pixels). Returns the new positions
     (M, 2) and a confidence 0..1 per point (how well the patch can be located: low on a straight edge
-    without texture)."""
+    without texture). initial: optional first guess of the shift (M, 2) in pixels."""
     points = np.asarray(points, dtype=np.float64)
     pyramid = [(np.asarray(image0, np.float32), np.asarray(image1, np.float32))]
     for _ in range(levels - 1):
@@ -588,7 +598,7 @@ def lk_track(image0, image1, points, window=9, levels=FT_LEVELS, iterations=FT_I
     ox, oy = ox.ravel(), oy.ravel()
     weight = np.exp(-(ox ** 2 + oy ** 2) / (2.0 * (max(window, 3) / 4.0) ** 2))
     weight /= weight.sum()
-    shift = np.zeros_like(points)
+    shift = np.zeros_like(points) if initial is None else np.array(initial, dtype=np.float64)
     confidence = np.zeros(len(points))
 
     def sample(array, x, y):
@@ -637,6 +647,56 @@ def smooth_along_rings(steps, confidence, n_ring, sigma=FT_RING_SIGMA):
         den = gaussian_filter1d(w, sigma, axis=0, mode="wrap")
         out[ring] = num / den[:, None]
     return out
+
+
+def denoise_steps(pos, step, conf, valid, n_ring=FT_NODES, sigma_n=FT_RING_SIGMA, sigma_t=None, sigma_z=0.0,
+                  lost_mm=FT_LOST_MM):
+    """Clean up the movement of all tracked points in one phase step.
+    pos, step: (slice, 2 * n_ring, 2) in mm (positions before the step, the step itself); conf (slice, 2 * n_ring);
+    valid (slice,) bool. In every outline:
+      1. points whose step differs from the median of their neighbours by more than lost_mm are 'lost' and get
+         that median instead;
+      2. the step is split into the part across the outline (radial: well determined by the edge) and the part
+         along it (circumferential: only weakly determined, the aperture problem);
+      3. the radial part is smoothed along the outline with sigma_n points, the circumferential part with the
+         larger sigma_t points (default sigma_n) and, when sigma_z > 0, also between neighbouring slices.
+    Returns (smoothed step, number of lost points, number of points)."""
+    sigma_t = sigma_n if sigma_t is None else max(float(sigma_t), 1e-6)
+    nz, total = step.shape[0], step.shape[1]
+    tangential = np.zeros((nz, total))
+    weights = np.zeros((nz, total))
+    radial = np.zeros((nz, total))
+    tangents = np.zeros_like(step)
+    lost = count = 0
+    slices = [k for k in range(nz) if valid[k]]
+    for k in slices:
+        for ring in (slice(0, n_ring), slice(n_ring, 2 * n_ring)):
+            p, st = pos[k, ring], step[k, ring].copy()
+            t = np.roll(p, -1, axis=0) - np.roll(p, 1, axis=0)
+            t = t / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+            n = np.stack([-t[:, 1], t[:, 0]], axis=1)
+            near = median_filter(st, size=(7, 1), mode="wrap")
+            bad = np.linalg.norm(st - near, axis=1) > lost_mm
+            st[bad] = near[bad]
+            lost += int(bad.sum())
+            count += len(bad)
+            w = np.maximum(conf[k, ring], 1e-3) * np.where(bad, 0.1, 1.0)
+            for target, direction, sigma in ((radial, n, sigma_n), (tangential, t, sigma_t)):
+                value = (st * direction).sum(axis=1)
+                target[k, ring] = (gaussian_filter1d(value * w, sigma, mode="wrap")
+                                   / np.maximum(gaussian_filter1d(w, sigma, mode="wrap"), 1e-9))
+            weights[k, ring] = w
+            tangents[k, ring] = t
+    if sigma_z > 0 and len(slices) > 1:                       # circumferential movement between slices
+        idx = np.asarray(slices)
+        num = gaussian_filter1d(tangential[idx] * weights[idx], sigma_z, axis=0, mode="nearest")
+        den = gaussian_filter1d(weights[idx], sigma_z, axis=0, mode="nearest")
+        tangential[idx] = num / np.maximum(den, 1e-9)
+    out = np.zeros_like(step)
+    for k in slices:
+        normal = np.stack([-tangents[k, :, 1], tangents[k, :, 0]], axis=1)
+        out[k] = tangential[k][:, None] * tangents[k] + radial[k][:, None] * normal
+    return out, lost, count
 
 
 def signed_distance(mask, sx, sy):
@@ -774,9 +834,124 @@ def smooth_tracks(tracks, order, sigma):
     return out
 
 
-def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, window, snap, drift, progress=None):
+def direct_refine(ctl, order, results, ed, images_of, spacing_xy, window, progress=None):
+    """Step 2 of high quality: the step-by-step result of every phase is checked and corrected by matching the ED
+    image directly with that phase (starting from the step-by-step position, so no errors pile up over 50 steps).
+    A direct match is trusted only as far as it agrees with a match back from the phase to ED (forward-backward
+    check) and stays within FT_DIRECT_MAX_MM of the step-by-step position.
+    Returns ({phase: refined positions}, {phase: weight (slice, M) 0..1}, share of trusted points)."""
+    sx, sy = spacing_xy
+    px = np.array([sx, sy])
+    ref = order[0]
+    ed_image = np.array(images_of(ref), copy=True)
+    refined, weights = {}, {}
+    trusted = total = 0
+    for n, phase in enumerate(order[1:], start=1):
+        ctl.check()
+        if progress:
+            progress(n, len(order) - 1)
+        image = images_of(phase)
+        y = results[phase].copy()
+        w = np.zeros(y.shape[:2])
+        for k in np.nonzero(ed["valid"])[0]:
+            x_px, y_px = ed["x"][k] / px, results[phase][k] / px
+            direct, conf = lk_track(ed_image[k], image[k], x_px, window, initial=y_px - x_px)
+            back, _ = lk_track(image[k], ed_image[k], direct, window, initial=x_px - direct)
+            error = np.linalg.norm(back - x_px, axis=1)                         # pixels
+            trust = np.exp(-(error / FT_BACK_PX) ** 2) * conf / (conf + 0.25)
+            move = (direct - y_px) * px                                         # mm
+            trust = np.where(np.linalg.norm(move, axis=1) > FT_DIRECT_MAX_MM, 0.0, trust)
+            y[k] = results[phase][k] + trust[:, None] * move
+            w[k] = trust
+            trusted += int((trust > 0.5).sum())
+            total += len(trust)
+        refined[phase], weights[phase] = y, w
+    return refined, weights, trusted / max(total, 1)
+
+
+def _fourier_basis(angle, order):
+    columns = [np.ones_like(angle)]
+    for m in range(1, order + 1):
+        columns += [np.cos(m * angle), np.sin(m * angle)]
+    return np.stack(columns, axis=1)
+
+
+def fit_motion_model(results, weights, order, ed, harmonics=3, sigma_z=FT_SMOOTH_SLICES, time_harmonics=FT_TIME_HARMONICS,
+                     n_ring=FT_NODES):
+    """Step 1 of high quality: the movement ALONG the wall is replaced by a smooth model.
+    For every slice and each of the two outlines the circumferential movement of the points (relative to the ED
+    outline) is fitted, weighted by how well each point was tracked, with a few harmonics around the ring
+    (constant = twist, then waves of 1, 2 ... cycles around the heart); the harmonic coefficients are then smoothed
+    between neighbouring slices and fitted over the cardiac cycle with a periodic curve that is zero at ED.
+    The movement across the wall (radial) is left as tracked. order: phases starting with ED.
+    Returns {phase: new positions}."""
+    x = ed["x"]
+    nz = x.shape[0]
+    valid = np.nonzero(ed["valid"])[0]
+    angle = np.arange(n_ring) * (2.0 * np.pi / n_ring)
+    basis = _fourier_basis(angle, int(harmonics))
+    n_coef = basis.shape[1]
+    phases = order[1:]
+    n_ph = len(phases)
+    coef = np.zeros((n_ph, nz, 2, n_coef))                      # phase, slice, ring (cavity, outer), coefficient
+    support = np.zeros((n_ph, nz, 2))
+    er = np.zeros_like(x)
+    et = np.zeros_like(x)
+    radial = {p: np.zeros(x.shape[:2]) for p in phases}
+    for k in valid:
+        for r, ring in enumerate((slice(0, n_ring), slice(n_ring, 2 * n_ring))):
+            centre = x[k, ring].mean(axis=0)
+            vec = x[k, ring] - centre
+            er[k, ring] = vec / np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-9)
+            et[k, ring] = np.stack([-er[k, ring][:, 1], er[k, ring][:, 0]], axis=1)
+    for i, phase in enumerate(phases):
+        d = results[phase] - x
+        for k in valid:
+            for r, ring in enumerate((slice(0, n_ring), slice(n_ring, 2 * n_ring))):
+                tau = (d[k, ring] * et[k, ring]).sum(axis=1)
+                radial[phase][k, ring] = (d[k, ring] * er[k, ring]).sum(axis=1)
+                w = np.maximum(weights[phase][k, ring], 0.02)
+                A = basis * w[:, None]
+                ridge = 1e-3 * np.eye(n_coef) * w.sum()
+                coef[i, k, r] = np.linalg.solve(A.T @ basis + ridge, A.T @ tau)
+                support[i, k, r] = w.sum()
+    if sigma_z > 0 and len(valid) > 1:                          # between neighbouring slices
+        for i in range(n_ph):
+            for r in range(2):
+                w = support[i, valid, r][:, None]
+                num = gaussian_filter1d(coef[i, valid, r] * w, sigma_z, axis=0, mode="nearest")
+                den = gaussian_filter1d(w, sigma_z, axis=0, mode="nearest")
+                coef[i, valid, r] = num / np.maximum(den, 1e-9)
+    if n_ph >= 4:                                               # over the cycle: periodic curve, zero at ED
+        K = int(min(time_harmonics, max((n_ph + 1) // 2 - 1, 1)))
+        phase_angle = 2.0 * np.pi * np.arange(1, n_ph + 1) / (n_ph + 1)
+        series = _fourier_basis(np.r_[0.0, phase_angle], K)      # ED (angle 0) is the first sample
+        for k in valid:
+            for r in range(2):
+                w = np.r_[10.0 * support[:, k, r].max(), support[:, k, r]]
+                A = series * w[:, None]
+                ridge = 1e-6 * np.eye(series.shape[1]) * w.sum()
+                values = np.vstack([np.zeros((1, n_coef)), coef[:, k, r]])
+                fit = np.linalg.solve(A.T @ series + ridge, A.T @ values)
+                coef[:, k, r] = (series @ fit)[1:]
+    out = {}
+    for i, phase in enumerate(phases):
+        y = results[phase].copy()
+        for k in valid:
+            for r, ring in enumerate((slice(0, n_ring), slice(n_ring, 2 * n_ring))):
+                tau = basis @ coef[i, k, r]
+                y[k, ring] = x[k, ring] + tau[:, None] * et[k, ring] + radial[phase][k, ring][:, None] * er[k, ring]
+        out[phase] = y
+    return out
+
+
+def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, window, snap, drift, smooth_deg=FT_SMOOTH_DEGREES,
+                quality=QUALITY_STANDARD, harmonics=3, progress=None):
     """Follow the ED outline points through every phase and back to the ED image. images_of(phase) -> (slice, row,
-    column) grey values; masks_of(phase) -> (outer, inner). Returns ({phase: y (nz, M, 2) mm}, drift info)."""
+    column) grey values; masks_of(phase) -> (outer, inner). smooth_deg: smoothing of the movement along the outlines
+    (degrees; 0 = only the basic smoothing, no smoothing between slices). quality model: the smooth motion model with
+    `harmonics` harmonics (fit_motion_model); quality high: plus direct matching to the ED image (direct_refine).
+    Returns ({phase: y (nz, M, 2) mm}, info)."""
     sx, sy = spacing_xy
     nz = ed["x"].shape[0]
     start = phases.index(ref_phase)
@@ -788,6 +963,10 @@ def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, win
     n_ring = FT_NODES
     min_area = np.pi * OUTLINE_MIN_RADIUS_MM ** 2
     confidences = []
+    degrees_per_node = 360.0 / FT_NODES
+    sigma_t = None if smooth_deg <= 0 else max(float(smooth_deg) / degrees_per_node, FT_RING_SIGMA)
+    sigma_z = 0.0 if smooth_deg <= 0 else FT_SMOOTH_SLICES
+    lost_total = points_total = 0
     for n, phase in enumerate(sequence):
         ctl.check()
         if progress:
@@ -795,12 +974,19 @@ def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, win
         image = images_of(phase)
         outer_m, inner_m = masks_of(phase)
         moved = current.copy()
+        raw_step = np.zeros_like(current)
+        conf_all = np.ones(current.shape[:2])
+        px = np.array([sx, sy])
         for k in np.nonzero(ed["valid"])[0]:
-            pts_px = current[k] / np.array([sx, sy])
-            new_px, conf = lk_track(previous_image[k], image[k], pts_px, window)
-            step = smooth_along_rings(new_px - pts_px, conf, n_ring)
-            moved[k] = (pts_px + step) * np.array([sx, sy])
+            new_px, conf = lk_track(previous_image[k], image[k], current[k] / px, window)
+            raw_step[k] = (new_px - current[k] / px) * px
+            conf_all[k] = conf
             confidences.append(float(np.median(conf)))
+        step, lost, count = denoise_steps(current, raw_step, conf_all, ed["valid"], n_ring, FT_RING_SIGMA, sigma_t, sigma_z)
+        lost_total += lost
+        points_total += count
+        for k in np.nonzero(ed["valid"])[0]:
+            moved[k] = current[k] + step[k]
             if snap:
                 has_cavity = inner_m[k].sum() * sx * sy >= min_area
                 if has_cavity:
@@ -814,12 +1000,40 @@ def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, win
     closing = results.pop(ref_phase)                           # where the points are after a whole cycle
     drift_mm = np.linalg.norm(closing - ed["x"], axis=-1)
     info = {"median_mm": float(np.nanmedian(drift_mm)), "largest_mm": float(np.nanmax(drift_mm)),
-            "confidence": float(np.median(confidences)) if confidences else 0.0, "corrected": bool(drift)}
+            "lost_pct": 100.0 * lost_total / max(points_total, 1), "corrected": bool(drift)}
     if drift:
         offset = closing - ed["x"]
+        offset, _, _ = denoise_steps(ed["x"], np.nan_to_num(offset), np.ones(offset.shape[:2]), ed["valid"], n_ring,
+                                     FT_RING_SIGMA, sigma_t, sigma_z, lost_mm=3.0 * FT_LOST_MM)   # the drift itself is noisy
         total = len(sequence)
         for index, phase in enumerate(order[1:], start=1):
             results[phase] = results[phase] - offset * (index / total)
+            if snap:
+                outer_m, inner_m = masks_of(phase)
+                for k in np.nonzero(ed["valid"])[0]:
+                    if inner_m[k].sum() * sx * sy >= min_area:
+                        results[phase][k, :n_ring] = snap_to_outline(
+                            results[phase][k, :n_ring], signed_distance(inner_m[k], sx, sy), sx, sy)
+                    if (outer_m[k] | inner_m[k]).any():
+                        results[phase][k, n_ring:] = snap_to_outline(
+                            results[phase][k, n_ring:], signed_distance(outer_m[k] | inner_m[k], sx, sy), sx, sy)
+    if quality in (QUALITY_MODEL, QUALITY_HIGH) and len(order) > 2:
+        if quality == QUALITY_HIGH:
+            ctl.log("Matching the ED image directly with every phase (forward-backward checked) ...")
+            refined, trust, share = direct_refine(
+                ctl, order, results, ed, images_of, (sx, sy), window,
+                progress=(lambda i, n_total: progress(i, n_total)) if progress else None)
+            info["trusted_pct"] = 100.0 * share
+            ctl.log(f"  direct matches trusted for {100.0 * share:.0f} % of the points "
+                    "(the others keep the step-by-step result)")
+        else:
+            refined = {p: results[p] for p in order[1:]}
+            trust = {p: np.ones(results[p].shape[:2]) for p in order[1:]}
+        ctl.log(f"  fitting the circumferential movement with {int(harmonics)} harmonics around the heart, "
+                f"between slices and over the cycle ...")
+        model = fit_motion_model(refined, trust, order, ed, int(harmonics), sigma_z)
+        for phase in order[1:]:
+            results[phase] = model[phase]
             if snap:
                 outer_m, inner_m = masks_of(phase)
                 for k in np.nonzero(ed["valid"])[0]:
@@ -834,14 +1048,19 @@ def track_cycle(ctl, phases, ref_phase, ed, images_of, masks_of, spacing_xy, win
 
 def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_existing=True,
                      keep_wall_volume=True, max_overlap_loss=0.05, time_smoothing=1.0,
-                     method=METHOD_POLAR, ft_snap=True, ft_drift=True, ft_window=9):
+                     method=METHOD_POLAR, ft_snap=True, ft_drift=True, ft_window=9, ft_smooth=FT_SMOOTH_DEGREES,
+                     ft_quality=QUALITY_MODEL, ft_harmonics=3):
     """Displacement of the left ventricle: ED (reference) -> every other phase, forward and inverse,
     saved as lv_displacement.npz in every phase folder.
 
     method: METHOD_POLAR (contour polar mapping, from the outlines only) or METHOD_FEATURE (the outlines are
     tracked through the cine images). Feature tracking options: ft_snap puts the tracked points back onto
     the outlines of the segmentation (only the position along the outline stays from the images), ft_drift
-    takes out the drift after one round of the cardiac cycle, ft_window is the size of the tracked patch (pixels).
+    takes out the drift after one round of the cardiac cycle, ft_window is the size of the tracked patch (pixels),
+    ft_smooth the smoothing of the movement along the wall (degrees around the heart; 0 = basic only),
+    ft_quality: QUALITY_STANDARD (step by step), QUALITY_MODEL (the movement along the wall replaced by a smooth
+    model with ft_harmonics harmonics around the heart: much smoother circumferential strain) or QUALITY_HIGH
+    (the model plus direct matching to the ED image; experimental, it did not help in synthetic tests).
 
     reference: the ED phase (None: the phase with the largest cavity).
     keep_wall_volume: correct the field so that the wall keeps its volume (incompressible muscle).
@@ -875,10 +1094,17 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
     if method not in METHOD_NAMES:
         raise ValueError(f"Unknown displacement method {method!r}")
     ft_window = int(ft_window) | 1                               # odd patch size
+    ft_smooth = max(0.0, float(ft_smooth))
+    ft_quality = ft_quality if ft_quality in QUALITY_NAMES else QUALITY_MODEL
+    ft_harmonics = int(min(max(int(ft_harmonics), 1), 8))
     method_text = METHOD_NAMES[method]
     if method == METHOD_FEATURE:
         method_text += (f" (patch {ft_window} px; outlines kept: {'yes' if ft_snap else 'no'}; "
-                        f"drift taken out: {'yes' if ft_drift else 'no'})")
+                        f"drift taken out: {'yes' if ft_drift else 'no'}; "
+                        f"smoothing along the wall: {'basic only' if ft_smooth <= 0 else f'{ft_smooth:g} deg'}; "
+                        + ("quality: standard)" if ft_quality == QUALITY_STANDARD else
+                           f"motion model with {ft_harmonics} harmonics" + (
+                               ", direct matching to ED)" if ft_quality == QUALITY_HIGH else ")")))
     ctl.log(f"Settings: {method_text}; "
             f"smoothing over time: {'NO' if time_smoothing <= 0 else f'{time_smoothing:g} phases'}; "
             f"wall volume kept constant: {volume_text}")
@@ -934,7 +1160,8 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
                 max_overlap_loss=np.float64(-1.0 if max_overlap_loss is None else float(max_overlap_loss)),
                 time_smoothing=np.float64(time_smoothing), has_inverse=np.bool_(compute_inverse),
                 register_on=np.asarray(method), ft_snap=np.bool_(bool(ft_snap)),
-                ft_drift=np.bool_(bool(ft_drift)), ft_window=np.int32(ft_window),
+                ft_drift=np.bool_(bool(ft_drift)), ft_window=np.int32(ft_window), ft_smooth=np.float64(ft_smooth),
+                ft_quality=np.asarray(ft_quality), ft_harmonics=np.int32(ft_harmonics),
                 source_signature=np.asarray(sig))
 
     def stale_reason(path):
@@ -958,7 +1185,10 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
                 if str(d["register_on"]) != method:
                     return "the displacement method changed"
                 if method == METHOD_FEATURE and (bool(d["ft_snap"]) != bool(ft_snap) or bool(d["ft_drift"]) != bool(ft_drift)
-                                                 or int(d["ft_window"]) != ft_window):
+                                                 or int(d["ft_window"]) != ft_window
+                                                 or abs(float(d["ft_smooth"]) - ft_smooth) > 1e-9
+                                                 or str(d["ft_quality"]) != ft_quality
+                                                 or (ft_quality != QUALITY_STANDARD and int(d["ft_harmonics"]) != ft_harmonics)):
                     return "a feature tracking setting changed"
                 if bool(d["wall_volume_kept"]) != bool(keep_wall_volume):
                     return "the wall volume setting changed"
@@ -1053,10 +1283,12 @@ def run_displacement(ctl, grid_dir, reference=None, compute_inverse=True, skip_e
 
         ctl.log("Following the ED outline points through the cine images (all phases, then back to ED) ...")
         positions, drift = track_cycle(
-            ctl, phases, ref_phase, ed_pts, images_of, masks_of, (sx, sy), ft_window, bool(ft_snap), bool(ft_drift),
+            ctl, phases, ref_phase, ed_pts, images_of, masks_of, (sx, sy), ft_window, bool(ft_snap), bool(ft_drift), ft_smooth,
+            ft_quality, ft_harmonics,
             progress=lambda i, n_total: ctl.progress(int(len(phases) * i / max(n_total, 1)), total))
-        ctl.log(f"  tracking confidence (median over the patches): {drift['confidence']:.2f}; "
-                f"after one full cycle the points were off by median {drift['median_mm']:.2f} mm, "
+        ctl.log(f"  points treated as lost during tracking (their step differed from their neighbours' by more than "
+                f"{FT_LOST_MM:g} mm, replaced by the neighbours' movement): {drift['lost_pct']:.2f} % of all steps")
+        ctl.log(f"  after one full cycle the points were off by median {drift['median_mm']:.2f} mm, "
                 f"largest {drift['largest_mm']:.2f} mm"
                 + (" (taken out)" if drift["corrected"] else " (NOT taken out)"))
         if drift["median_mm"] > 1.5 and not drift["corrected"]:
@@ -1640,6 +1872,46 @@ class DisplacementTab(TaskTab):
         self.ft_window_spin.setToolTip(window_tip)
         self.form.addRow("Feature tracking: patch size (pixels)", self.ft_window_spin)
         self.form.labelForField(self.ft_window_spin).setToolTip(window_tip)
+        self.ft_quality_combo = QComboBox()
+        for key_, label_ in QUALITY_NAMES.items():
+            self.ft_quality_combo.addItem(label_, key_)
+        self.ft_quality_combo.setCurrentIndex(1)                   # smooth motion model
+        quality_tip = ("Standard: the points are followed from phase to phase, smoothed along the wall.\n"
+                       "Smooth motion model: the movement along the wall is replaced by a smooth model: a few harmonics "
+                       "around the heart, smoothed between slices and over the cardiac cycle. Much smoother "
+                       "circumferential strain, but local differences smaller than the model can show are flattened.\n"
+                       "Plus direct matching: in addition every phase is matched directly with the ED image, so errors "
+                       "cannot add up over many steps (a match is only used where matching back agrees). Experimental: "
+                       "in synthetic tests it gave no gain, because the muscle looks different in each phase.")
+        self.ft_quality_combo.setToolTip(quality_tip)
+        self.form.addRow("Feature tracking: quality", self.ft_quality_combo)
+        self.form.labelForField(self.ft_quality_combo).setToolTip(quality_tip)
+        self.ft_harmonics_spin = QSpinBox()
+        self.ft_harmonics_spin.setRange(1, 8)
+        self.ft_harmonics_spin.setValue(3)
+        harmonics_tip = ("Motion model only: how detailed the circumferential movement model is. The basic part is the "
+                         "twist of the whole ring; 1 harmonic adds one wave around the heart; 3 allows up to three waves (about 120 degree "
+                         "wide features). Fewer = smoother and steadier, more = follows local differences but "
+                         "also more noise.")
+        self.ft_harmonics_spin.setToolTip(harmonics_tip)
+        self.form.addRow("Feature tracking: motion model harmonics", self.ft_harmonics_spin)
+        self.form.labelForField(self.ft_harmonics_spin).setToolTip(harmonics_tip)
+        self.ft_quality_combo.currentIndexChanged.connect(lambda *_: self._sync_method())
+        self.ft_smooth_spin = QDoubleSpinBox()
+        self.ft_smooth_spin.setRange(0.0, 90.0)
+        self.ft_smooth_spin.setSingleStep(5.0)
+        self.ft_smooth_spin.setDecimals(0)
+        self.ft_smooth_spin.setSuffix(" deg")
+        self.ft_smooth_spin.setValue(FT_SMOOTH_DEGREES)
+        smooth_tip = ("Feature tracking: smoothing of the movement ALONG the wall (circumferential), in degrees around "
+                      "the heart. Images only tell the tracker how far a point moved across an edge, so the movement "
+                      "along the wall is noisy, and circumferential strain (its derivative) becomes patchy. Larger "
+                      "values give a smoother strain map but flatten real local differences. The same setting also "
+                      "smooths this movement between neighbouring slices. 0 = only the basic smoothing, no smoothing "
+                      "between slices. The movement across the wall (radial) is not affected.")
+        self.ft_smooth_spin.setToolTip(smooth_tip)
+        self.form.addRow("Feature tracking: smoothing along the wall", self.ft_smooth_spin)
+        self.form.labelForField(self.ft_smooth_spin).setToolTip(smooth_tip)
         self.method_combo.currentIndexChanged.connect(lambda *_: self._sync_method())
         self._sync_method()
         self.time_spin = QDoubleSpinBox()
@@ -1726,8 +1998,10 @@ class DisplacementTab(TaskTab):
     def _sync_method(self):
         """The feature tracking options only matter for feature tracking."""
         feature = self.method_combo.currentData() == METHOD_FEATURE
-        for widget in (self.ft_snap_check, self.ft_drift_check, self.ft_window_spin):
+        for widget in (self.ft_snap_check, self.ft_drift_check, self.ft_window_spin, self.ft_smooth_spin,
+                       self.ft_quality_combo):
             widget.setEnabled(feature)
+        self.ft_harmonics_spin.setEnabled(feature and self.ft_quality_combo.currentData() != QUALITY_STANDARD)
 
     def _sync_overlap_limit(self):
         """The overlap limit belongs to the wall volume correction."""
@@ -1817,7 +2091,9 @@ class DisplacementTab(TaskTab):
                     (None if self.overlap_spin.value() >= 1.0 else float(self.overlap_spin.value())),
                     float(self.time_spin.value()),
                     str(self.method_combo.currentData()), self.ft_snap_check.isChecked(),
-                    self.ft_drift_check.isChecked(), int(self.ft_window_spin.value()))
+                    self.ft_drift_check.isChecked(), int(self.ft_window_spin.value()),
+                    float(self.ft_smooth_spin.value()),
+                    str(self.ft_quality_combo.currentData()), int(self.ft_harmonics_spin.value()))
 
         def job(ctl):
             summary = {}

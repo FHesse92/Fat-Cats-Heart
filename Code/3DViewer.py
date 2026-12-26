@@ -1117,38 +1117,62 @@ class KpiDialog(QDialog):
         self.note.setText(note)
 
 
+def colour_map(name, clim=None):
+    """The one colour map family used everywhere: coolwarm, with grey at 0 whatever the limits are.
+    'coolwarm': blue negative, red positive; 'coolwarm_r': the other way round;
+    'coolwarm_upper': grey (0) to red, for quantities that cannot be negative (magnitudes, distances).
+    With clim = (low, high) the map is stretched on each side of 0 separately, so asymmetric limits keep
+    grey exactly at 0 (blue fills the range below 0, red the range above)."""
+    import matplotlib
+    from matplotlib.colors import ListedColormap
+    base = matplotlib.colormaps["coolwarm"]
+    if name == "coolwarm_upper":
+        return ListedColormap(base(np.linspace(0.5, 1.0, 256)), name="coolwarm_upper")
+    reverse = name == "coolwarm_r"
+    if clim is None:
+        return matplotlib.colormaps[name]
+    low, high = float(clim[0]), float(clim[1])
+    fraction = min(max(-low / (high - low), 0.0), 1.0) if high > low else 0.5       # where 0 sits on the bar
+    t = np.linspace(0.0, 1.0, 512)
+    below = 0.5 * t / max(fraction, 1e-9)
+    above = 0.5 + 0.5 * (t - fraction) / max(1.0 - fraction, 1e-9)
+    position = np.clip(np.where(t < fraction, below, above), 0.0, 1.0)
+    colours = base(1.0 - position if reverse else position)
+    return ListedColormap(colours, name=name + "_stretched")
+
+
 class ColourScaleDialog(QDialog):
-    """Limits and colour map of the colour bar."""
+    """Limits and label of the colour bar. The colour map is always coolwarm with grey at 0: signed quantities
+    take a lower and an upper limit (they need not be equal; each side of 0 is stretched over its own range),
+    quantities that cannot be negative take an upper limit (the scale runs from 0 to it)."""
 
-    COLOUR_MAPS = ("turbo", "coolwarm", "viridis", "plasma", "inferno", "magma", "cividis", "jet",
-                   "rainbow", "seismic", "RdBu_r", "Spectral_r", "hot", "gray")
-
-    def __init__(self, parent, title, limits, cmap, size=(0.05, 0.6)):
+    def __init__(self, parent, title, limits, signed, size=(0.05, 0.6)):
         super().__init__(parent)
         self.setWindowTitle("Colour scale")
+        self.signed = bool(signed)
         layout = QVBoxLayout(self)
         self.title_edit = QLineEdit(title)  # the label shown next to the colour bar
-        self.low, self.high = QDoubleSpinBox(), QDoubleSpinBox()
-        for spin, value in ((self.low, limits[0]), (self.high, limits[1])):
-            spin.setRange(-1e9, 1e9)
-            spin.setDecimals(3)
-            spin.setValue(float(value))
+        self.low, self.limit = QDoubleSpinBox(), QDoubleSpinBox()
+        self.low.setRange(-1e9, -1e-6)
+        self.low.setDecimals(3)
+        self.low.setValue(-float(max(abs(limits[0]), 1e-6)) if limits[0] < 0 else -float(max(abs(limits[1]), 1e-6)))
+        self.low.setToolTip("Lower limit (negative). Grey stays at 0; the blue/red range below 0 is stretched to it.")
+        self.limit.setRange(1e-6, 1e9)
+        self.limit.setDecimals(3)
+        self.limit.setValue(float(max(abs(limits[1]), 1e-6)))
+        self.limit.setToolTip("Upper limit. Grey is always 0. " + (
+            "The colours above 0 are stretched to this value." if self.signed else "The scale runs from 0 to this value."))
         self.bar_width, self.bar_height = QDoubleSpinBox(), QDoubleSpinBox()  # size of the bar, % of the window
         for spin, value, (low, high) in ((self.bar_width, size[0], (1, 40)), (self.bar_height, size[1], (5, 95))):
             spin.setRange(low, high)
             spin.setDecimals(1)
             spin.setSuffix(" %")
             spin.setValue(round(float(value) * 100, 1))
-        self.cmap_combo = QComboBox()
-        names = list(self.COLOUR_MAPS)
-        if cmap not in names:
-            names.insert(0, cmap)
-        self.cmap_combo.addItems(names)
-        self.cmap_combo.setCurrentText(cmap)
-        for caption, widget in (("Label", self.title_edit), ("Lower limit", self.low),
-                                ("Upper limit", self.high), ("Bar width", self.bar_width),
-                                ("Bar height", self.bar_height),
-                                ("Colour map", self.cmap_combo)):
+        rows = [("Label", self.title_edit)]
+        if self.signed:
+            rows.append(("Lower limit (negative)", self.low))
+        rows += [("Upper limit", self.limit), ("Bar width", self.bar_width), ("Bar height", self.bar_height)]
+        for caption, widget in rows:
             row = QHBoxLayout()
             row.addWidget(QLabel(caption), 1)
             row.addWidget(widget, 2)
@@ -1166,8 +1190,9 @@ class ColourScaleDialog(QDialog):
         self.accept()
 
     def values(self):
-        lo, hi = float(self.low.value()), float(self.high.value())
-        return (min(lo, hi), max(lo, hi)), self.cmap_combo.currentText(), self.title_edit.text().strip()
+        upper = float(self.limit.value())
+        lower = float(self.low.value()) if self.signed else 0.0
+        return (lower, upper), self.title_edit.text().strip()
 
     def size(self):
         """Width and height of the colour bar as fractions of the 3D window."""
@@ -2069,7 +2094,7 @@ class ViewerTab(QWidget):
         self.info_box.setVisible(False)
         self.info_rows, self.distance_rows = [], []
         self.bar_geometry = {}  # where the user dragged the colour bar: position_x/_y, width, height
-        self.scale_overrides = {}  # colouring -> {'clim': (low, high), 'cmap': name}, set by double click
+        self.scale_overrides = {}  # colouring -> {'clim': (low, high)}, set by double click
         self.ef_panel = QWidget()
         ef_layout = QVBoxLayout(self.ef_panel)
         ef_layout.setContentsMargins(0, 0, 0, 0)
@@ -3049,13 +3074,18 @@ class ViewerTab(QWidget):
 
     @staticmethod
     def colour_settings(colouring, scalar_name):
+        """(limits, colour map name, label). One colour map family, coolwarm, with grey at 0: signed quantities
+        have symmetric limits; magnitudes and distances run from 0 (grey) to red. Circumferential strain is
+        drawn the other way round (blue = positive = lengthening, red = negative = shortening); radial strain
+        and everything else signed: blue negative, red positive."""
         if colouring == DISTANCE_KEY:
-            return DISTANCE_CLIM_MM, "turbo", "Distance to the other result (mm)"
+            return DISTANCE_CLIM_MM, "coolwarm_upper", "Distance to the other result (mm)"
         if colouring in STRAIN_KEYS:
             clim = (-50.0, 50.0) if colouring == "Volumetric strain" else (-30.0, 30.0)
-            return clim, "coolwarm", f"{colouring} (%)"
+            name = "coolwarm_r" if STRAIN_KEYS[colouring] == "Strain_Circumferential_pct" else "coolwarm"
+            return clim, name, f"{colouring} (%)"
         if scalar_name == "Displacement_Magnitude_mm":
-            return DISPLACEMENT_CLIM_MM, "turbo", "ED-to-phase displacement (mm)"
+            return DISPLACEMENT_CLIM_MM, "coolwarm_upper", "ED-to-phase displacement (mm)"
         limit = float(DISPLACEMENT_CLIM_MM[1])
         return (-limit, limit), "coolwarm", f"ED-to-phase {colouring} (mm)"
 
@@ -3074,10 +3104,12 @@ class ViewerTab(QWidget):
             pass
 
     def scale_settings(self, colouring, scalar_name):
-        """colour_settings() with the limits / colour map the user typed after a double click."""
+        """colour_settings() with the limits the user typed after a double click; the colour map object is
+        stretched so that grey sits at 0 for these limits."""
         clim, cmap, title = self.colour_settings(colouring, scalar_name)
         custom = getattr(self, "scale_overrides", {}).get(colouring, {})
-        return custom.get("clim", clim), custom.get("cmap", cmap), custom.get("title") or title
+        clim = custom.get("clim", clim)
+        return clim, colour_map(cmap, clim), custom.get("title") or title
 
     def _bars(self):
         try:
@@ -3179,7 +3211,7 @@ class ViewerTab(QWidget):
         clim, cmap, title = self.scale_settings(colouring, scalar)
         self._remember_bar()
         size = (self.bar_geometry.get("width", 0.05), self.bar_geometry.get("height", 0.6))
-        dialog = ColourScaleDialog(self, title, clim, cmap, size)
+        dialog = ColourScaleDialog(self, title, clim, clim[0] < 0, size)
         if not dialog.exec_():
             return
         if dialog.reset_requested:
@@ -3188,8 +3220,8 @@ class ViewerTab(QWidget):
         else:
             width, height = dialog.size()
             self.bar_geometry = {**self.bar_geometry, "width": width, "height": height}
-            limits, name, label = dialog.values()
-            self.scale_overrides[colouring] = {"clim": limits, "cmap": name, "title": label}
+            limits, label = dialog.values()
+            self.scale_overrides[colouring] = {"clim": limits, "title": label}
         self._keep_bar_geometry = True  # the typed size must not be overwritten by the old bar
         self.render()
 
