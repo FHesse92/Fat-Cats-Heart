@@ -320,7 +320,7 @@ def summarise_dice(per_phase):
         scores = np.array([v for _, v in values])
         worst_phase, worst = min(values, key=lambda item: item[1])
         lines.append(f"{name}: mean {scores.mean():.3f}   best {scores.max():.3f}   "
-                     f"worst {worst:.3f} (phase {worst_phase:02d})")
+                     f"worst {worst:.3f} (phase {worst_phase + 1:02d})")
     return "\n".join(lines)
 
 
@@ -726,7 +726,7 @@ class CompareTab(QWidget):
             has_lv = data[key].get("has_lv", True)
             rv = data[key]["rv"]
             values = {
-                "phase": f"{self.phase_of[key]:02d}",
+                "phase": f"{self.phase_of[key] + 1:02d}",
                 "slice": f"{k + 1}/{counts[key]}",
                 "position": "-" if position is None or k >= len(position) else f"{position[k]:.1f} mm",
                 "trigger": "-" if trigger is None or k >= len(trigger) else f"{trigger[k]:.0f} ms",
@@ -878,7 +878,7 @@ class CompareTab(QWidget):
                 self.diff_panel.set_title(  # rich text: the div makes Qt read the tags
                     f"<div>{coloured('A')} vs. {coloured('B')}</div>")
 
-            self.phase_label.setText(f"{phase:02d}  ({self.phase_slider.value() + 1}/{len(self.phases)})")
+            self.phase_label.setText(f"{phase + 1:02d}  ({self.phase_slider.value() + 1}/{len(self.phases)})")
             self.slice_label.setText(f"{index[first] + 1}/{counts[first]}")
             if different:
                 self.slice_label_b.setText(f"{index[results[1]] + 1}/{counts[results[1]]}")

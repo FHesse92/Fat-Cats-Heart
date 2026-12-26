@@ -722,18 +722,18 @@ class PhaseMatcher:
     def table(self, mode, phases_a, phases_b, name_a="A", name_b="B"):
         """Plain-text table: every phase of A, its partner in B, and both cavity volumes."""
         a, b = self._info("A", phases_a), self._info("B", phases_b)
-        lines = [f"ED (largest cavity): {name_a} phase {phases_a[a['ed']]:02d}, "
-                 f"{name_b} phase {phases_b[b['ed']]:02d}",
-                 f"ES (smallest cavity): {name_a} phase {phases_a[a['es']]:02d}, "
-                 f"{name_b} phase {phases_b[b['es']]:02d}", "",
+        lines = [f"ED (largest cavity): {name_a} phase {phases_a[a['ed']] + 1:02d}, "
+                 f"{name_b} phase {phases_b[b['ed']] + 1:02d}",
+                 f"ES (smallest cavity): {name_a} phase {phases_a[a['es']] + 1:02d}, "
+                 f"{name_b} phase {phases_b[b['es']] + 1:02d}", "",
                  f"{name_a[:12]:>12} {'vol mL':>8}   {name_b[:12]:>12} {'vol mL':>8}   cycle position A / B"]
         for i, phase in enumerate(phases_a):
             partner = self.partner(mode, phase, phases_a, phases_b)
             j = phases_b.index(partner)
             mark_a = " ED" if i == a["ed"] else " ES" if i == a["es"] else ""
             mark_b = " ED" if j == b["ed"] else " ES" if j == b["es"] else ""
-            lines.append(f"{phase:>9d}{mark_a:<3} {a['volumes'][i] / 1000.0:8.1f}   "
-                         f"{partner:>9d}{mark_b:<3} {b['volumes'][j] / 1000.0:8.1f}   "
+            lines.append(f"{phase + 1:>9d}{mark_a:<3} {a['volumes'][i] / 1000.0:8.1f}   "
+                         f"{partner + 1:>9d}{mark_b:<3} {b['volumes'][j] / 1000.0:8.1f}   "
                          f"{a['positions'][i]:.2f} / {b['positions'][j]:.2f}")
         return "\n".join(lines)
 

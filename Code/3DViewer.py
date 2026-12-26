@@ -720,7 +720,7 @@ class EfPlot(QWidget):
             return [(0.0, "ED 0"), (0.5, "0.5"), (1.0, "ES 1"), (1.5, "1.5"), (2.0, "ED 2")]
         frames = sorted({int(f) for frames_, _ in self.curves.values() for f in frames_})
         step = max(1, len(frames) // 10)
-        return [(float(f), str(f)) for f in frames[::step]]
+        return [(float(f), str(f + 1)) for f in frames[::step]]
 
     def x_title(self):
         return ("Position in the cardiac cycle (0 = end diastole, 1 = end systole)"
@@ -1100,7 +1100,7 @@ class KpiDialog(QDialog):
                 text = "n/a" if value is None else fmt.format(value)
                 frame = None if values is None else values.get(key + "_FRAME")
                 if value is not None and frame is not None:
-                    text += f"  (frame {frame:02d})"
+                    text += f"  (frame {int(frame) + 1:02d})"
                 extra = None if values is None else values.get(key + "_NOTE")
                 if value is not None and extra:
                     text += f"  ({extra})"
@@ -1186,13 +1186,14 @@ def vertex_areas(mesh):
     return weights
 
 
-def lateral_weights(mesh, axis, spacing_mm, max_axial=0.6):
+def lateral_weights(mesh, axis, spacing_mm, max_axial=0.85, trim_slices=0):
     """Vertex weights (area shares) with the flat ends of a surface left out.
 
     The surface of a segmented cavity is closed at the first and last slice by flat caps; radial and
-    circumferential strain mean nothing there. A vertex is dropped when its normal points mostly along
-    the through-plane axis (|n . axis| > max_axial), or when it lies within half a slice of either end
-    of the surface along that axis. Returns (weights, number of vertices dropped)."""
+    circumferential strain mean nothing there. Only the truly flat ends go: a vertex is dropped when its
+    normal points almost along the through-plane axis (|n . axis| > max_axial, within about 32 degrees)
+    and it lies within half a slice of either end of the surface along that axis. The side wall, the rim
+    next to a cap and the curved apex stay. Returns (weights, number of vertices dropped)."""
     surface = mesh if mesh.is_all_triangles else mesh.triangulate()
     points = np.asarray(surface.points, dtype=np.float64)
     triangles = np.asarray(surface.faces).reshape(-1, 4)[:, 1:]
@@ -1206,8 +1207,12 @@ def lateral_weights(mesh, axis, spacing_mm, max_axial=0.6):
     axis = np.asarray(axis, dtype=np.float64)
     axis = axis / np.linalg.norm(axis)
     along = points @ axis
-    keep = (np.abs(normals @ axis) <= max_axial) \
-        & (along > along.min() + 0.5 * spacing_mm) & (along < along.max() - 0.5 * spacing_mm)
+    flat = np.abs(normals @ axis) > max_axial
+    at_end = (along <= along.min() + 0.5 * spacing_mm) | (along >= along.max() - 0.5 * spacing_mm)
+    keep = ~(flat & at_end)
+    if trim_slices > 0:        # whole slices at each end, whatever the normal
+        band = (trim_slices + 0.5) * spacing_mm
+        keep &= (along > along.min() + band) & (along < along.max() - band)
     weights = vertex_areas(mesh) * keep
     return weights, int((~keep).sum())
 
@@ -1272,6 +1277,24 @@ def mask_perimeter(mask, row_mm, col_mm, sigma=0.8):
                     total += float(length((points[a][0][sel], points[a][1][sel]),
                                           (points[b][0][sel], points[b][1][sel])).sum())
     return total
+
+
+def mid_wall_mask(inner, outer, row_mm, col_mm):
+    """The region inside the mid-thickness line of the wall in one 2D slice (bool). A point is on the
+    mid-thickness line when it is as far from the cavity outline as from the outer outline: with signed
+    distances (negative inside) d_in to the cavity and d_out to the outer outline, that is d_in + d_out = 0.
+    Without a wall (outer = cavity) the line is the cavity outline itself."""
+    inner = np.asarray(inner, dtype=bool)
+    outer = np.asarray(outer, dtype=bool) | inner
+    sampling = (float(row_mm), float(col_mm))
+    d_in = distance_transform_edt(~inner, sampling=sampling) - distance_transform_edt(inner, sampling=sampling)
+    d_out = distance_transform_edt(~outer, sampling=sampling) - distance_transform_edt(outer, sampling=sampling)
+    return (d_in + d_out) <= 0.0
+
+
+def mid_wall_perimeter(inner, outer, row_mm, col_mm):
+    """Length (mm) of the mid-thickness line of the wall in one 2D slice."""
+    return mask_perimeter(mid_wall_mask(inner, outer, row_mm, col_mm), row_mm, col_mm)
 
 
 def outline_strain(lengths, ref_index, min_mm=5.0):
@@ -1410,7 +1433,7 @@ class CurvePlot(QWidget):
         stride = max(1, len(frames) // 10)
         for f in frames[::stride]:
             painter.setPen(text_colour)
-            painter.drawText(QRectF(px(f) - 20, rect.bottom() + 3, 40, 14), Qt.AlignCenter, str(f))
+            painter.drawText(QRectF(px(f) - 20, rect.bottom() + 3, 40, 14), Qt.AlignCenter, str(f + 1))
         painter.drawText(QRectF(rect.left(), rect.bottom() + 20, rect.width(), 16), Qt.AlignCenter, "Frame (cardiac phase)")
         painter.save(); painter.translate(12, rect.center().y()); painter.rotate(-90)
         painter.drawText(QRectF(-100, -8, 200, 16), Qt.AlignCenter, self.unit); painter.restore()
@@ -1484,7 +1507,7 @@ class CurvePlot(QWidget):
                 dy = rect.bottom() - (c - y0) / (y1 - y0) * rect.height() - event.y()
                 if (dx * dx + dy * dy) ** 0.5 < best:
                     best = (dx * dx + dy * dy) ** 0.5
-                    text = f"{self.names.get(result, result)}, frame {int(f)}: {c:.2f} {self.unit.split('(')[-1].rstrip(')')}  (SD {d:.2f})"
+                    text = f"{self.names.get(result, result)}, frame {int(f) + 1}: {c:.2f} {self.unit.split('(')[-1].rstrip(')')}  (SD {d:.2f})"
         for result, e in self.extra.items():
             for f, c in zip(e["frames"], e["values"]):
                 if not np.isfinite(c):
@@ -1493,7 +1516,7 @@ class CurvePlot(QWidget):
                 dy = rect.bottom() - (c - y0) / (y1 - y0) * rect.height() - event.y()
                 if (dx * dx + dy * dy) ** 0.5 < best:
                     best = (dx * dx + dy * dy) ** 0.5
-                    text = f"{self.names.get(result, result)}, frame {int(f)}, {self.extra_label}: {c:.2f} %"
+                    text = f"{self.names.get(result, result)}, frame {int(f) + 1}, {self.extra_label}: {c:.2f} %"
         if text:
             QToolTip.showText(event.globalPos(), text, self)
 
@@ -1524,7 +1547,9 @@ class SurfaceCurveDialog(QDialog):
         self.part_combo = QComboBox()
         self.part_combo.setToolTip("Which surface to average over. 'LV Cavity' is the inner (endocardial) "
                                    "surface; 'LV Wall' is the myocardium surface (inner and outer). "
-                                   "'LV Cavity and LV Wall' draws both (the wall in a lighter tone).")
+                                   "'LV Cavity and LV Wall' draws both (the wall in a lighter tone). "
+                                   "Circumferential strain and radial strain (thickening) are strains of the wall, "
+                                   "so only 'LV Wall' is offered for them.")
         self._last_ticked = None
         self.stat_combo = QComboBox()
         self.stat_combo.addItem("Mean (weighted by surface area)", "mean")
@@ -1569,6 +1594,15 @@ class SurfaceCurveDialog(QDialog):
             "only the side wall is averaged.")
         self.caps_check.stateChanged.connect(lambda *_: self.draw())
         form.addWidget(self.caps_check, 3, 0, 1, 4)
+        self.trim_spin = QSpinBox()
+        self.trim_spin.setRange(0, 3)
+        self.trim_spin.setToolTip(
+            "Also leave out whole slices at the first and the last slice of the surface. The first and last slice "
+            "of a stack are where the segmentation is least reliable (the wall may be partly cut or the outline "
+            "may jump between phases); 0 keeps them.")
+        self.trim_spin.valueChanged.connect(lambda *_: self.draw())
+        form.addWidget(QLabel("Also leave out slices at each end"), 4, 0, 1, 2)
+        form.addWidget(self.trim_spin, 4, 2)
         layout.addLayout(form)
         self.plot = CurvePlot()
         layout.addWidget(self.plot, 1)
@@ -1584,19 +1618,36 @@ class SurfaceCurveDialog(QDialog):
         layout.addLayout(row)
         self.data, self.outline = {}, {}
 
-    def prepare(self):
-        """Offer the surfaces that exist in the shown results."""
+    WALL_ONLY_FIELDS = ("Circumferential strain", RADIAL_STRAIN_NAME)
+
+    def sync_parts(self):
+        """Offer the surfaces that exist in the shown results. Circumferential strain and radial strain
+        (thickening) are strains of the wall, so for results with a wall only 'LV Wall' is offered for them.
+        Returns True when the list changed."""
         parts = [p for p in ("LV Cavity", "LV Wall") if p in self.viewer.available_parts(
             self.viewer.phases[self.viewer.phase_slider.value()] if self.viewer.phases else None)]
+        field = self.field_combo.currentText() if hasattr(self, "field_combo") else ""
+        if field in self.WALL_ONLY_FIELDS and "LV Wall" in parts:
+            wanted = ["LV Wall"]
+        else:
+            wanted = list(parts or ["LV Cavity", "LV Wall"])
+            if len(parts) == 2:
+                wanted.append(BOTH_LV)
+        shown = [self.part_combo.itemText(i) for i in range(self.part_combo.count())]
+        if shown == wanted:
+            return False
         current = self.part_combo.currentText()
         self.part_combo.blockSignals(True)
         self.part_combo.clear()
-        self.part_combo.addItems(parts or ["LV Cavity", "LV Wall"])
-        if len(parts) == 2:
-            self.part_combo.addItem(BOTH_LV)
-        if current in parts or (current == BOTH_LV and len(parts) == 2):
-            self.part_combo.setCurrentText(current)
+        self.part_combo.addItems(wanted)
+        self.part_combo.setCurrentText(current if current in wanted else wanted[0])
         self.part_combo.blockSignals(False)
+        self.data = {}
+        return True
+
+    def prepare(self):
+        """Offer the surfaces that exist in the shown results."""
+        self.sync_parts()
         self.follow_surface(force=True)
         self.update_controls()
         if self.viewer.set_choices(self.field_combo, self.viewer.quantity_reasons(), prefer="Circumferential strain"):
@@ -1628,8 +1679,9 @@ class SurfaceCurveDialog(QDialog):
 
     OUTLINE_FIELDS = ("Circumferential strain", RADIAL_PCT_NAME, RADIAL_STRAIN_NAME)
     OUTLINE_TIP = ("The dashed curve exists for circumferential strain and the radial displacement as % of the "
-                   "ED radius (from the cavity outline) and for radial strain (wall thickening, from the "
-                   "outer and cavity outlines, results with a wall only): the quantities the outlines "
+                   "ED radius (from the mid-thickness line of the wall: half way between the cavity and the "
+                   "outer outline) and for radial strain (wall thickening = wall area divided by the length of "
+                   "that mid-thickness line, results with a wall only): the quantities the outlines "
                    "give without registration.")
     DEFINITION_TIP = ("Green-Lagrange or engineering strain applies to the strain quantities (not to volumetric "
                       "strain, and not to displacements).")
@@ -1657,6 +1709,7 @@ class SurfaceCurveDialog(QDialog):
 
     def draw(self):
         viewer = self.viewer
+        self.sync_parts()
         self.update_controls()
         field = self.field_combo.currentText()
         key = {**STRAIN_KEYS, **DISPLACEMENT_KEYS, **COMPONENT_KEYS}[field]
@@ -1667,10 +1720,11 @@ class SurfaceCurveDialog(QDialog):
                 label = slot_name(viewer.ctx, result) + (f" ({part})" if len(parts) > 1 else "")
                 try:
                     self.data[curve_key(result, part)] = viewer.surface_curve(
-                        result, part, key, exclude_caps=self.caps_check.isChecked())
+                        result, part, key, exclude_caps=self.caps_check.isChecked(),
+                        **({"trim_slices": self.trim_spin.value()} if self.trim_spin.value() else {}))
                     if self.caps_check.isChecked():
                         d = self.data[curve_key(result, part)]
-                        notes.append(f"{label}: {d['dropped']} of {d['vertices']} surface points "
+                        notes.append(f"{label}: {d.get('area_left_out_pct', 0.0):.1f} % of the surface area "
                                      "(the flat ends) left out.")
                 except Cancelled:
                     self.note.setText("Cancelled.")
@@ -1688,7 +1742,7 @@ class SurfaceCurveDialog(QDialog):
                         what = "wall thickness"
                     else:
                         self.outline[result] = viewer.outline_curve(result)
-                        what = "outline"
+                        what = "mid-thickness outline"
                     used = self.outline[result]["used"]
                     notes.append(f"{slot_name(viewer.ctx, result)} {what}: {min(used[1:] or used)} to {max(used)} "
                                  "slices per frame.")
@@ -2377,8 +2431,8 @@ class ViewerTab(QWidget):
         reference = self._rv_reference(result) if structure == "rv" else self._reference(result)
         if stored_reference is not None and stored_reference != reference:
             raise ValueError(
-                f"{path.name} was calculated relative to phase {stored_reference:02d}, but the "
-                f"viewer reference of result {result} is {reference:02d}. Re-run Displacement.")
+                f"{path.name} was calculated relative to phase {stored_reference + 1:02d}, but the "
+                f"viewer reference of result {result} is {reference + 1:02d}. Re-run Displacement.")
         if field.ndim != 4 or field.shape[-1] != 3:
             raise ValueError(f"Expected displacement array (z,y,x,3), got {field.shape}")
         return {"field": field, "spacing": spacing, "direction": direction, "origin": origin}
@@ -2567,9 +2621,9 @@ class ViewerTab(QWidget):
     def phase_text(self, phase):
         """Same wording as the 2D Viewer: the phase number, then the frame count (k/N)."""
         try:
-            return f"Phase {phase:02d}  ({self.phases.index(phase) + 1}/{len(self.phases)})"
+            return f"Phase {phase + 1:02d}  ({self.phases.index(phase) + 1}/{len(self.phases)})"
         except ValueError:
-            return f"Phase {phase:02d}"
+            return f"Phase {phase + 1:02d}"
 
     def phase_slider_changed(self, _value):
         if self.phases:
@@ -2673,7 +2727,7 @@ class ViewerTab(QWidget):
     # CURVES OF A FIELD AVERAGED OVER A SURFACE
     # --------------------------------------------------------
 
-    def surface_curve(self, result, part, key, progress=True, exclude_caps=True):
+    def surface_curve(self, result, part, key, progress=True, exclude_caps=True, trim_slices=0):
         """Average of one field over a surface in every frame of a result.
 
         The surface is the ED surface (so every frame averages the same material points); the field
@@ -2682,7 +2736,7 @@ class ViewerTab(QWidget):
         phases = list(self.phases_by_result.get(result) or [])
         reference = self._reference(result)
         cache_key = (result, part, key, self.sdf_spin.value(), self.iteration_spin.value(),
-                     self.relax_spin.value(), self.close_ends_check.isChecked(), reference, bool(exclude_caps))
+                     self.relax_spin.value(), self.close_ends_check.isChecked(), reference, bool(exclude_caps), int(trim_slices))
         if cache_key in self.curve_cache:
             return self.curve_cache[cache_key]
         if reference not in phases or len(phases) < 2:
@@ -2697,19 +2751,21 @@ class ViewerTab(QWidget):
             close_ends=self.close_ends_check.isChecked())
         basis = local_basis(mesh.points, data) if key in COMPONENT_KEYS.values() else None
         weights, dropped = vertex_areas(mesh), 0
+        total_area = float(weights.sum())
         if exclude_caps:
             grid = [np.asarray(data[name], dtype=np.float64) for name in "xyz"]
             if grid[0].shape[0] > 1:
                 axis = np.array([g[1, 0, 0] - g[0, 0, 0] for g in grid])
                 if np.linalg.norm(axis) > 1e-9:
-                    weights, dropped = lateral_weights(mesh, axis, float(np.linalg.norm(axis)))
+                    weights, dropped = lateral_weights(mesh, axis, float(np.linalg.norm(axis)), trim_slices=int(trim_slices))
         dialog = None
         if progress and QApplication.instance() is not None:
             dialog = QProgressDialog(f"Averaging {part} over {len(phases)} frames...", "Cancel", 0, len(phases), self)
             dialog.setWindowModality(Qt.WindowModal)
             dialog.setMinimumDuration(0)
         out = {"frames": [], "mean": [], "sd": [], "median": [],
-               "vertices": int(len(weights)), "dropped": dropped}
+               "vertices": int(len(weights)), "dropped": dropped,
+               "area_left_out_pct": 100.0 * (1.0 - float(weights.sum()) / total_area) if total_area > 0 else 0.0}
         normal_strain = key in STRAIN_KEYS.values() and key != "Strain_Volumetric_pct"
         if normal_strain:   # the same curve as engineering strain (L / L_ED - 1), converted point by point
             out.update(mean_eng=[], sd_eng=[], median_eng=[])
@@ -2735,11 +2791,12 @@ class ViewerTab(QWidget):
         return out
 
     def outline_curve(self, result):
-        """Circumferential strain of the cavity from the outline length in every slice (no registration).
-        Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
+        """Circumferential strain of the wall from the length of its mid-thickness line in every slice (no
+        registration): the line half way between the cavity outline and the outer outline (the cavity
+        outline itself when the result has no wall). Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
         phases = list(self.phases_by_result.get(result) or [])
         reference = self._reference(result)
-        key = ("outline", result, reference)
+        key = ("outline_mid", result, reference)
         if key in self.curve_cache:
             return self.curve_cache[key]
         if reference not in phases or len(phases) < 2:
@@ -2748,6 +2805,7 @@ class ViewerTab(QWidget):
         for phase in phases:
             data = self._phase(result, phase)
             inner, x, y, z = data["inner"], data["x"], data["y"], data["z"]
+            outer = data["outer"] if "outer" in data else inner
             row = []
             for k in range(inner.shape[0]):
                 if not inner[k].any():
@@ -2755,10 +2813,12 @@ class ViewerTab(QWidget):
                     continue
                 step_col = np.array([g[k, 0, 1] - g[k, 0, 0] for g in (x, y, z)]) if inner.shape[2] > 1 else np.zeros(3)
                 step_row = np.array([g[k, 1, 0] - g[k, 0, 0] for g in (x, y, z)]) if inner.shape[1] > 1 else np.zeros(3)
-                row.append(mask_perimeter(inner[k], float(np.linalg.norm(step_row)), float(np.linalg.norm(step_col))))
+                row.append(mid_wall_perimeter(inner[k], outer[k], float(np.linalg.norm(step_row)),
+                                              float(np.linalg.norm(step_col))))
             lengths.append(row)
         result_dict = outline_strain(lengths, phases.index(reference))
         result_dict["frames"] = [int(p) for p in phases]
+        result_dict["slices"] = int(lengths and len(lengths[0]))
         self.curve_cache[key] = result_dict
         return result_dict
 
@@ -2771,8 +2831,8 @@ class ViewerTab(QWidget):
 
     def wall_curve(self, result):
         """Radial strain (wall thickening) from the outlines alone (no registration). In every slice the wall
-        thickness is the wall area divided by the mean length of the outer and the cavity outline; it is
-        compared with the thickness at ED. Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
+        thickness is the wall area (between the cavity outline and the outer outline) divided by the length of
+        the mid-thickness line; it is compared with the thickness at ED. Returns {'frames', 'gl', 'eng', 'used'} (strain in %)."""
         phases = list(self.phases_by_result.get(result) or [])
         reference = self._reference(result)
         key = ("wall", result, reference)
@@ -2796,12 +2856,13 @@ class ViewerTab(QWidget):
                     t_row.append(0.0); a_row.append(0.0)
                     continue
                 area = float(wall.sum()) * row_mm * col_mm
-                mean_length = 0.5 * (mask_perimeter(outer[k], row_mm, col_mm) + mask_perimeter(inner[k], row_mm, col_mm))
-                t_row.append(area / mean_length if mean_length > 0 else 0.0)
+                mid_length = mid_wall_perimeter(inner[k], outer[k], row_mm, col_mm)
+                t_row.append(area / mid_length if mid_length > 0 else 0.0)
                 a_row.append(area)
             thickness.append(t_row); areas.append(a_row)
         out = thickness_strain(thickness, areas, phases.index(reference))
         out["frames"] = [int(p) for p in phases]
+        out["slices"] = int(thickness and len(thickness[0]))
         self.curve_cache[key] = out
         return out
 
@@ -2876,9 +2937,9 @@ class ViewerTab(QWidget):
                     cursors[result] = float(shown[result])
                 names[result] = slot_name(self.ctx, result)
                 now = ef[phases.index(shown[result])] if shown[result] in phases else float("nan")
-                lines.append(f"{names[result]}: EDV {edv / 1000.0:.1f} mL (frame {phases[ed_index]:02d}), "
-                             f"ESV {esv / 1000.0:.1f} mL (frame {phases[es_index]:02d}), overall EF "
-                             f"{overall:.1f} %  |  this frame {shown[result]:02d}: {now:.1f} %")
+                lines.append(f"{names[result]}: EDV {edv / 1000.0:.1f} mL (frame {phases[ed_index] + 1:02d}), "
+                             f"ESV {esv / 1000.0:.1f} mL (frame {phases[es_index] + 1:02d}), overall EF "
+                             f"{overall:.1f} %  |  this frame {shown[result] + 1:02d}: {now:.1f} %")
         except Exception as error:  # noqa: BLE001  (the 3D view must not fail because of this plot)
             curves, cursors, names = {}, {}, {}
             lines = [f"Ejection fraction not available: {error}"]
@@ -3181,7 +3242,7 @@ class ViewerTab(QWidget):
                 if not mask.any():
                     cavity_only = wall_wanted and rv["inner"].any()
                     lines.append(f"{name}: no {part}"
-                                 f" in phase {phase:02d}" + (" (this model labels the RV cavity only)"
+                                 f" in phase {phase + 1:02d}" + (" (this model labels the RV cavity only)"
                                  if cavity_only else ""))
                     continue
                 try:
@@ -3237,7 +3298,7 @@ class ViewerTab(QWidget):
                         specular=0.4, specular_power=30, name=key)
                 self.surface_actors[key] = actor
                 self.rv_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
-                                     f"{shown[result]:02d}", f"{self._rv_reference(result):02d}",
+                                     f"{shown[result] + 1:02d}", f"{self._rv_reference(result) + 1:02d}",
                                      slice_text(mask), f"{mesh.n_points:,}", f"{mesh.n_cells:,}", "-"))
         return lines
 
@@ -3480,12 +3541,12 @@ class ViewerTab(QWidget):
             def ed_text(r):
                 bits = []
                 if r in lv_capable:
-                    bits.append(f"LV {self._reference(r):02d}")
+                    bits.append(f"LV {self._reference(r) + 1:02d}")
                 if self._phase(r, shown[r]).get("rv") is not None:
-                    bits.append(f"RV {self._rv_reference(r):02d}")
+                    bits.append(f"RV {self._rv_reference(r) + 1:02d}")
                 return f"{r}: " + ", ".join(bits) if bits else ""
             references = "; ".join(t for t in map(ed_text, results) if t) or "none"
-            pair = (f"Phase {phase:02d} (A) = {shown['B']:02d} (B)  ({self.phase_slider.value() + 1}/{len(self.phases)})"
+            pair = (f"Phase {phase + 1:02d} (A) = {shown['B'] + 1:02d} (B)  ({self.phase_slider.value() + 1}/{len(self.phases)})"
                     if len(results) == 2 and shown["A"] != shown["B"] else self.phase_text(phase))
             self.phase_label.setText(pair)
             anatomical = colouring in {RADIAL_STRAIN_NAME, "Circumferential strain",
@@ -3509,7 +3570,7 @@ class ViewerTab(QWidget):
                 for part in lv_parts:
                     surface = surfaces[(result, part)]
                     info_rows.append((results.index(result), SURFACE_PARTS.index(part), name, part,
-                                      f"{shown[result]:02d}", f"{surface['reference']:02d}",
+                                      f"{shown[result] + 1:02d}", f"{surface['reference'] + 1:02d}",
                                       self.lv_slice_text(self._phase(result, surface["geometry_phase"]), part),
                                       f"{surface['mesh'].n_points:,}", f"{surface['mesh'].n_cells:,}",
                                       f"{stray_voxels:,} voxels" if stray_voxels else "none"))
@@ -3691,7 +3752,7 @@ class ViewerTab(QWidget):
                     self.phase_slider.setValue(index)
                     self.phase_slider.blockSignals(False)
                     if not self.render(silent=True):
-                        raise RuntimeError(f"Phase {self.phases[index]:02d}: {self._last_error}")
+                        raise RuntimeError(f"Phase {self.phases[index] + 1:02d}: {self._last_error}")
                     frame = self.plotter.screenshot(return_img=True)
                     height, width = frame.shape[:2]
                     writer.append_data(frame[:height - height % 2, :width - width % 2])
