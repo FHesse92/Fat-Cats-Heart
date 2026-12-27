@@ -510,6 +510,53 @@ def pad_for_closed_ends(mask, x, y, z):
         extend(x), extend(y), extend(z)
 
 
+def calculate_sdf_by_slices(mask, spacing, smoothing_mm, factor=None):
+    """Signed distance field made slice by slice (shape-based interpolation).
+    The distance of every slice is measured IN ITS PLANE only; between slices the distances are blended linearly, on
+    a through-plane grid made finer by `factor`. The surface is then a smooth loft between the slice outlines. (The
+    3D distance of calculate_sdf measures across the 10 mm gap between slices too, which makes terraces.)
+    A slice without any mask between two slices with mask is blended from them; an empty slice beyond the last
+    one closes the surface with a flat cap half a slice further. Returns (sdf on the finer grid, factor)."""
+    mask = np.asarray(mask, dtype=bool)
+    if not mask.any():
+        raise ValueError("Segmentation mask is empty.")
+    n = mask.shape[0]
+    step_z, step_y, step_x = (float(v) for v in spacing)
+    in_plane = (step_y, step_x)
+    if factor is None:
+        factor = int(np.clip(np.ceil(step_z / max(2.0 * min(in_plane), 1e-6)), 1, 8))
+    filled = np.nonzero(mask.reshape(n, -1).any(axis=1))[0]
+    slices = np.zeros(mask.shape, dtype=np.float32)
+    for k in filled:
+        padded = np.pad(mask[k], 1, mode="constant", constant_values=False)
+        inside = distance_transform_edt(padded, sampling=in_plane)
+        outside = distance_transform_edt(~padded, sampling=in_plane)
+        slices[k] = (outside - inside)[1:-1, 1:-1]
+    first, last = int(filled[0]), int(filled[-1])
+    for k in range(first + 1, last):                          # a slice with nothing, between slices with something
+        if k not in filled:
+            lower = int(filled[filled < k].max())
+            upper = int(filled[filled > k].min())
+            w = (k - lower) / float(upper - lower)
+            slices[k] = (1 - w) * slices[lower] + w * slices[upper]
+    for k in range(first - 1, -1, -1):                        # beyond the ends: |distance| closes it half a slice out
+        slices[k] = np.abs(slices[first]) + 1e-3 * (first - k)
+    for k in range(last + 1, n):
+        slices[k] = np.abs(slices[last]) + 1e-3 * (k - last)
+    if factor > 1:
+        position = np.linspace(0.0, n - 1.0, (n - 1) * factor + 1)
+        lower = np.minimum(np.floor(position).astype(int), n - 2)
+        w = (position - lower).astype(np.float32)[:, None, None]
+        fine = (1 - w) * slices[lower] + w * slices[lower + 1]
+    else:
+        fine = slices
+    if smoothing_mm > 0:
+        sigma_z = max(smoothing_mm, 0.35 * step_z)            # a loft has creases at the slices: smooth them over
+        fine = gaussian_filter(fine, sigma=(sigma_z / (step_z / factor), smoothing_mm / step_y, smoothing_mm / step_x),
+                               mode="nearest")
+    return fine, factor
+
+
 def reconstruct_sdf_mesh(
     mask,
     x,
@@ -518,7 +565,8 @@ def reconstruct_sdf_mesh(
     smoothing_mm,
     mesh_iterations,
     relaxation,
-    close_ends=False
+    close_ends=False,
+    by_slices=False
 ):
 
     spacing = calculate_voxel_spacing(
@@ -531,11 +579,15 @@ def reconstruct_sdf_mesh(
         mask, x, y, z = pad_for_closed_ends(mask, x, y, z)
 
     # Generate signed distance field
-    sdf = calculate_sdf(
-        mask,
-        spacing,
-        smoothing_mm
-    )
+    factor = 1
+    if by_slices:
+        sdf, factor = calculate_sdf_by_slices(mask, spacing, smoothing_mm)
+    else:
+        sdf = calculate_sdf(
+            mask,
+            spacing,
+            smoothing_mm
+        )
 
     # Extract zero-level surface
     vertices_ijk, faces, normals, values = (
@@ -545,6 +597,10 @@ def reconstruct_sdf_mesh(
             allow_degenerate=False
         )
     )
+
+    if factor > 1:                                            # back to slice numbers of the original grid
+        vertices_ijk = np.array(vertices_ijk, dtype=np.float64)
+        vertices_ijk[:, 0] /= factor
 
     # Map vertices to DICOM patient coordinates
     vertices_xyz = map_vertices_to_patient_coordinates(
@@ -903,6 +959,20 @@ COMPONENT_KEYS = {
     "Radial displacement as % of the ED radius": "Displacement_RadialPct",
 }
 RADIAL_PCT_NAME = "Radial displacement as % of the ED radius"
+# Colour limits (%, low, high) every strain starts with; a double click on the colour bar changes them.
+STRAIN_DEFAULT_LIMITS = {
+    "Strain_Circumferential_pct": (-25.0, 5.0),
+    "Strain_Radial_pct": (-5.0, 40.0),
+    "Strain_Volumetric_pct": (-50.0, 50.0),
+}
+# Entries that are not offered in the menus (the fields are still computed and stored, nothing is deleted).
+HIDDEN_MENU_ITEMS = {
+    "Displacement X", "Displacement Y", "Displacement Z", DISTANCE_KEY,
+    "Maximum principal strain", "Minimum principal strain",
+    "Strain patient X", "Strain patient Y", "Strain patient Z", "Volumetric strain",
+}
+# What the curves window offers: the three strains and the displacement magnitude.
+CURVE_QUANTITIES = [RADIAL_STRAIN_NAME, "Circumferential strain", "Longitudinal strain", "Displacement magnitude"]
 FIELD_KEYS = {**STRAIN_KEYS, **DISPLACEMENT_KEYS, **COMPONENT_KEYS}   # menu text -> field name
 METHOD_NAMES = {"outline": "Polar mapping", "feature": "Feature tracking", "segmentation": "Contour-based Demons",
                 "image": "Intensity-based Demons"}
@@ -1211,125 +1281,6 @@ def fill_slice_gaps(mask, gap):
     padded = np.pad(mask, ((reach, reach), (0, 0), (0, 0)))
     closed = binary_closing(padded, structure=np.ones((2 * reach + 1, 1, 1), bool))
     return closed[reach:-reach] | mask
-
-
-def refine_by_outline(phase_data, shift, use, rounds=6, max_extra_mm=8.0):
-    """Second stage of slice_alignment: each slice (heart outline = wall + cavity) is moved a little further so that
-    its outline lies on the average outline of the two slices next to it. This catches what the cavity centres
-    miss (the wall outline itself, a slice that is off but whose centre happens to be near the curve). The extra
-    move is limited, and its overall trend along the stack is removed so the heart's own tilt stays."""
-    from scipy.ndimage import shift as nd_shift
-    mask = (np.asarray(phase_data["inner"], dtype=bool) | np.asarray(phase_data["outer"], dtype=bool)).astype(np.float32)
-    x, y, z = (np.asarray(phase_data[name], dtype=np.float64) for name in "xyz")
-    n_slices, n_rows, n_cols = mask.shape
-    mid = (slice(None), n_rows // 2, n_cols // 2)
-    e_row = np.stack([a[:, min(n_rows // 2 + 1, n_rows - 1), n_cols // 2] - a[:, n_rows // 2, n_cols // 2] for a in (x, y, z)], axis=1)
-    e_col = np.stack([a[:, n_rows // 2, min(n_cols // 2 + 1, n_cols - 1)] - a[:, n_rows // 2, n_cols // 2] for a in (x, y, z)], axis=1)
-    basis = np.stack([e_row[use].mean(axis=0), e_col[use].mean(axis=0)], axis=1)   # (3, 2): mm per pixel step
-    if np.linalg.matrix_rank(basis) < 2:
-        return shift
-    pixel_mm = float(np.mean(np.linalg.norm(basis, axis=0)))
-    to_pixels = np.linalg.pinv(basis)                         # 3 -> (rows, cols)
-    start = shift @ to_pixels.T                               # (slices, 2) pixels, from the first stage
-    move = start.copy()
-    limit = max_extra_mm / max(pixel_mm, 1e-6)
-    has = mask.reshape(n_slices, -1).sum(axis=1) >= 30
-    for _ in range(rounds):
-        for k in use:
-            neighbours = [j for j in (k - 1, k + 1) if 0 <= j < n_slices and has[j]]
-            if not neighbours:
-                continue
-            reference = np.mean([nd_shift(mask[j], move[j], order=1, mode="constant") for j in neighbours], axis=0)
-            spectrum = np.fft.rfft2(reference) * np.conj(np.fft.rfft2(mask[k]))
-            corr = np.fft.fftshift(np.fft.irfft2(spectrum, s=mask[k].shape))
-            peak = np.unravel_index(np.argmax(corr), corr.shape)
-            sub = []
-            for axis in range(2):                              # sub-pixel position of the peak (parabola)
-                p = list(peak)
-                lo, hi = list(p), list(p)
-                lo[axis] = max(p[axis] - 1, 0)
-                hi[axis] = min(p[axis] + 1, corr.shape[axis] - 1)
-                a, b, c = corr[tuple(lo)], corr[tuple(p)], corr[tuple(hi)]
-                denominator = a - 2 * b + c
-                sub.append(float(peak[axis] - corr.shape[axis] // 2) + (0.5 * (a - c) / denominator if abs(denominator) > 1e-9 else 0.0))
-            wanted = np.array(sub)                             # where the slice has to go to match the neighbours
-            move[k] = np.clip(0.5 * move[k] + 0.5 * wanted, start[k] - limit, start[k] + limit)
-    extra = move - start                                      # what stage 2 added
-    t = shift_offset = np.asarray(phase_data.get("_offset", np.arange(n_slices)), dtype=np.float64)
-    design = np.vander((t[use] - t[use].mean()) / max(float(np.ptp(t[use])), 1e-9), 2)
-    for column in range(2):                                   # remove the trend: keep the heart's own tilt
-        coef, *_ = np.linalg.lstsq(design, extra[use, column], rcond=None)
-        extra[:, column] -= np.vander((t - t[use].mean()) / max(float(np.ptp(t[use])), 1e-9), 2) @ coef
-    for column in range(2):
-        extra[:, column] = np.interp(t, t[use], extra[use, column])
-    return shift + extra @ basis.T
-
-
-def slice_alignment(phase_data, min_voxels=30):
-    """Offsets between the slices of a short-axis stack (each slice is a separate breath-hold, so the heart sits
-    a little differently in every slice), from the cavity centres of one phase (the ED phase).
-    A smooth, gently curved line (the long axis) is fitted through the cavity centres of all slices (robust to a
-    slice that is off, weighted by cavity size); every slice is then moved IN ITS PLANE onto that line.
-    Returns None when there are too few slices with a cavity, else a dict with
-      'offset' (slice,): position of every slice along the through-plane axis (mm, relative to the first),
-      'shift' (slice, 3): the move of every slice in patient mm (slices without a cavity: from their neighbours),
-      'origin' (3,): position of the first slice, 'normal' (3,): through-plane direction,
-      'largest_mm', 'mean_mm': size of the shifts."""
-    inner = np.asarray(phase_data["inner"], dtype=bool)
-    x, y, z = (np.asarray(phase_data[name], dtype=np.float64) for name in "xyz")
-    n_slices = inner.shape[0]
-    if n_slices < 3:
-        return None
-    centre_row, centre_col = inner.shape[1] // 2, inner.shape[2] // 2
-    plane = np.stack([x[:, centre_row, centre_col], y[:, centre_row, centre_col], z[:, centre_row, centre_col]], axis=1)
-    normal = plane[-1] - plane[0]
-    if np.linalg.norm(normal) < 1e-9:
-        return None
-    normal = normal / np.linalg.norm(normal)
-    offset = (plane - plane[0]) @ normal
-    counts = inner.reshape(n_slices, -1).sum(axis=1)
-    use = np.nonzero(counts >= min_voxels)[0]
-    if len(use) < 3:
-        return None
-    centres = np.zeros((n_slices, 3))
-    for k in use:
-        m = inner[k]
-        centres[k] = [x[k][m].mean(), y[k][m].mean(), z[k][m].mean()]
-    t_use = offset[use]
-    pts = centres[use]
-    degree = 2 if len(use) >= 6 else 1                       # a gently curved axis; a line when there are few slices
-    base_weight = np.sqrt(counts[use].astype(np.float64))
-    weight = base_weight.copy()
-    tn = (t_use - t_use.mean()) / max(float(np.ptp(t_use)), 1e-9)
-    design = np.vander(tn, degree + 1)
-    for _ in range(8):                                       # weighted curve fit, off slices down-weighted
-        w = np.sqrt(weight)[:, None]
-        coef, *_ = np.linalg.lstsq(design * w, pts * w, rcond=None)
-        fitted = design @ coef
-        residual = np.linalg.norm(pts - fitted, axis=1)
-        scale = 1.5 * float(np.median(residual)) + 0.5       # mm
-        weight = base_weight / (1.0 + (residual / scale) ** 2)
-    shift = np.zeros((n_slices, 3))
-    for i, k in enumerate(use):
-        move = fitted[i] - centres[k]
-        shift[k] = move - float(move @ normal) * normal      # in the plane of the slice
-    for column in range(3):                                  # slices without a cavity follow their neighbours
-        shift[:, column] = np.interp(offset, offset[use], shift[use, column])
-    phase_data = dict(phase_data, _offset=offset)
-    shift = refine_by_outline(phase_data, shift, use)        # second stage: match the outlines of neighbouring slices
-    size = np.linalg.norm(shift[use], axis=1)
-    return {"offset": offset, "shift": shift, "origin": plane[0], "normal": normal,
-            "largest_mm": float(size.max()), "mean_mm": float(size.mean())}
-
-
-def apply_slice_alignment(points, alignment):
-    """Points (N, 3) moved with the shift of the slice they lie in (linear between slices)."""
-    if alignment is None:
-        return points
-    points = np.asarray(points, dtype=np.float64)
-    along = (points - alignment["origin"]) @ alignment["normal"]
-    moved = np.stack([np.interp(along, alignment["offset"], alignment["shift"][:, c]) for c in range(3)], axis=1)
-    return (points + moved).astype(np.float32 if getattr(points, "dtype", None) == np.float32 else np.float64)
 
 
 def vertex_areas(mesh):
@@ -1692,17 +1643,13 @@ class SurfaceCurveDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QGridLayout()
         self.field_combo = QComboBox()
-        for name in list(STRAIN_KEYS) + list(DISPLACEMENT_KEYS) + list(COMPONENT_KEYS):
+        for name in CURVE_QUANTITIES:
             self.field_combo.addItem(name)
         self.field_combo.setCurrentText("Circumferential strain")
         self.field_combo.setToolTip(
             "The quantity to average over the surface. Strain is Green-Lagrange strain relative to "
             "the end-diastolic (ED) frame, in %, so it is 0 at ED; negative means shortening. "
-            "Displacement is the movement of the surface points from their ED position, in mm. The radial, "
-            "long-axis and twist versions split it along the cavity axis: radial is the wall moving "
-            "in (negative) or out, which is what circumferential strain depends on. 'Radial displacement as % of "
-            "the ED radius' is the change of circumference the field implies at the wall: compare it with "
-            "the dashed outline curve (engineering).")
+            "Displacement magnitude is the movement of the surface points from their ED position, in mm.")
         self.part_combo = QComboBox()
         self.part_combo.setToolTip("Which surface to average over. 'LV Cavity' is the inner (endocardial) "
                                    "surface; 'LV Wall' is the myocardium surface (inner and outer). "
@@ -1985,7 +1932,6 @@ class ViewerTab(QWidget):
         self.bounds_cache = {}  # result -> box around the heart over all phases (fixed axis grid)
         self.curve_cache = {}  # (result, surface, field, ...) -> averages per frame
         self.mesh_cache = OrderedDict()  # finished surfaces, so scrubbing back over seen phases is quick
-        self.align_cache = {}  # result -> slice_alignment() of its ED frame
 
         self.play_timer = QTimer(self)
         self.play_timer.timeout.connect(self.advance_phase)
@@ -1998,7 +1944,13 @@ class ViewerTab(QWidget):
         self.prefetch_timer.timeout.connect(self.prefetch_step)
         self._prefetch_skip = set()
 
-        outer = QHBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setSpacing(2)  # the title sits close above the boxes
+        head = QLabel("3D Results of DICOM Images")
+        head.setStyleSheet("font-size: 18px; font-weight: bold;")
+        root.addWidget(head)
+        outer = QHBoxLayout()
+        root.addLayout(outer, 1)
         if VIEWER_IMPORT_ERROR is not None:
             message = QLabel(
                 "The 3D viewer needs pyvista, pyvistaqt and scikit-image.\n\n"
@@ -2080,7 +2032,7 @@ class ViewerTab(QWidget):
             ["Actual selected phase", "ED reference", "Displacement-deformed ED"],
             "Geometry source:")
         self.colouring_combo = combo(
-            ["Uniform", DISTANCE_KEY, *DISPLACEMENT_KEYS.keys(), *STRAIN_KEYS.keys()],
+            ["Uniform", *[n for n in (*DISPLACEMENT_KEYS, *STRAIN_KEYS) if n not in HIDDEN_MENU_ITEMS]],
             "Surface colouring:")
 
         self.deformation_scale_spin = QDoubleSpinBox()
@@ -2144,16 +2096,20 @@ class ViewerTab(QWidget):
         self.close_ends_check.stateChanged.connect(lambda *_: self.render())
         layout.addWidget(self.close_ends_check)
 
-        self.align_check = QCheckBox("Align the slices (removes breath-hold offsets)")
-        self.align_check.setChecked(True)
-        self.align_check.setToolTip(
-            "Every short-axis slice is a separate breath-hold, so the heart sits a little differently in each "
-            "slice and the surface shows steps. Ticked: a smooth, gently curved line (the long axis) is fitted through the "
-            "cavity centres of the end-diastolic frame and every slice is moved in its plane onto that line. The "
-            "same move is used in all frames, so the real movement of the heart is kept. Only the picture changes: "
-            "your segmentation, the displacement and all numbers stay as they are.")
-        self.align_check.stateChanged.connect(lambda *_: self.render())
-        layout.addWidget(self.align_check)
+        surface_row = QHBoxLayout()
+        surface_row.addWidget(QLabel("Surface made by:"))
+        self.surface_combo = QComboBox()
+        self.surface_combo.addItems(["3D voxel distance (as before)", "Slice-wise shape interpolation"])
+        self.surface_combo.setToolTip(
+            "3D voxel distance: the earlier way, which measures distances across the gaps between slices.\n"
+            "Slice-wise shape interpolation: the outline of every slice is measured in its own plane and the surface "
+            "is lofted smoothly between the slices (finer through-plane grid, slower). It helps where the outlines "
+            "change quickly from slice to slice; it does not remove offsets between slices.\n"
+            "Only the picture changes. The numbers in the analysis (averages, curves) still use the earlier surface.")
+        self.surface_combo.currentIndexChanged.connect(lambda *_: self.render())
+        surface_row.addWidget(self.surface_combo)
+        surface_row.addStretch(1)
+        layout.addLayout(surface_row)
 
         gap_row = QHBoxLayout()
         gap_row.addWidget(QLabel("Fill gaps between slices (slices):"))
@@ -2313,9 +2269,9 @@ class ViewerTab(QWidget):
         self.right_split = QSplitter(Qt.Vertical)
         self.right_split.addWidget(top)
         self.right_split.addWidget(self.lower_scroll)
-        self.right_split.setStretchFactor(0, 3)
+        self.right_split.setStretchFactor(0, 4)
         self.right_split.setStretchFactor(1, 1)
-        self.right_split.setSizes([700, 250])
+        self.right_split.setSizes([780, 210])   # a taller 3D view; the numbers below scroll
         outer.addWidget(self.right_split, 4)
 
     def update_mode_labels(self):
@@ -2766,7 +2722,7 @@ class ViewerTab(QWidget):
         self.play_timer.stop()
         self.playing = False
         self.play_button.setText("Play cardiac cycle")
-        for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache, self.align_cache):
+        for cache in (self.phase_cache, self.disp_cache, self.strain_cache, self.mesh_cache):
             cache.clear()
         self._grid_ref = {}
         self._prefetch_skip = set()
@@ -3152,33 +3108,12 @@ class ViewerTab(QWidget):
             return phase_data["inner"]
         return phase_data["outer"]
 
-    def _alignment(self, result):
-        """slice_alignment() of this result (from its ED frame), or None when it is switched off or there is no LV
-        or too little of it. Remembered per result."""
-        if not self.align_check.isChecked():
-            return None
-        if result not in self.align_cache:
-            try:
-                reference = self._reference(result)
-                data = self._phase(result, reference)
-                self.align_cache[result] = slice_alignment(data) if data.get("has_lv", True) else None
-            except Exception:  # noqa: BLE001 - the picture is then simply not aligned
-                self.align_cache[result] = None
-        self._show_alignment_size()
-        return self.align_cache[result]
-
-    def _show_alignment_size(self):
-        """Tell how large the slice shifts are, next to the tick box."""
-        sizes = [f"{self.align_cache[r]['largest_mm']:.1f}" for r in sorted(self.align_cache) if self.align_cache[r]]
-        base = "Align the slices (removes breath-hold offsets"
-        self.align_check.setText(base + (f"; largest shift {' / '.join(sizes)} mm)" if sizes else ")"))
-
     MESH_CACHE_LIMIT = 300  # finished surfaces kept (2 results x 2 surfaces x 50 phases = 200)
 
     def _surface_key(self, result, phase, geometry_source, colouring, part):
         return (result, phase, geometry_source, colouring, part,
                 self.sdf_spin.value(), self.iteration_spin.value(), self.relax_spin.value(),
-                self.close_ends_check.isChecked(), self.align_check.isChecked(), self.gap_spin.value(),
+                self.close_ends_check.isChecked(), self.surface_combo.currentIndex(), self.gap_spin.value(),
                 self.deformation_scale_spin.value() if geometry_source == "Displacement-deformed ED" else None)
 
     def _build_surface(self, result, phase, geometry_source, colouring, part="LV Wall"):
@@ -3210,6 +3145,7 @@ class ViewerTab(QWidget):
             mesh_iterations=self.iteration_spin.value(),
             relaxation=self.relax_spin.value(),
             close_ends=self.close_ends_check.isChecked(),
+            by_slices=self.surface_combo.currentIndex() == 1,
         )
 
         # Displacement vectors on the geometry being displayed (only when something needs them).
@@ -3249,10 +3185,6 @@ class ViewerTab(QWidget):
             scale = float(self.deformation_scale_spin.value())
             mesh.points = np.asarray(mesh.points).copy() + scale * vectors
 
-        alignment = self._alignment(result)                     # the picture only: values were sampled before
-        if alignment is not None:
-            mesh.points = apply_slice_alignment(mesh.points, alignment)
-
         return {"mesh": mesh, "spacing": spacing, "scalar": scalar_name,
                 "geometry_phase": geometry_phase, "reference": reference}
 
@@ -3265,7 +3197,7 @@ class ViewerTab(QWidget):
         if colouring == DISTANCE_KEY:
             return DISTANCE_CLIM_MM, "coolwarm_upper", "Distance to the other result (mm)"
         if colouring in STRAIN_KEYS:
-            clim = (-50.0, 50.0) if colouring == "Volumetric strain" else (-30.0, 30.0)
+            clim = STRAIN_DEFAULT_LIMITS.get(STRAIN_KEYS[colouring], (-30.0, 30.0))
             name = "coolwarm_r" if STRAIN_KEYS[colouring] == "Strain_Circumferential_pct" else "coolwarm"
             return clim, name, f"{colouring} (%)"
         if scalar_name == "Displacement_Magnitude_mm":
@@ -3468,7 +3400,8 @@ class ViewerTab(QWidget):
                         smoothing_mm=self.sdf_spin.value(),
                         mesh_iterations=self.iteration_spin.value(),
                         relaxation=self.relax_spin.value(),
-                        close_ends=self.close_ends_check.isChecked())
+                        close_ends=self.close_ends_check.isChecked(),
+                        by_slices=self.surface_combo.currentIndex() == 1)
                 except Exception as error:  # noqa: BLE001 - the LV view must still render
                     lines.append(f"{name}: {part} could not be meshed: {error}")
                     continue
@@ -3488,9 +3421,6 @@ class ViewerTab(QWidget):
                     if vectors is not None and deformed:  # deform after the scalars are sampled
                         mesh.points = np.asarray(mesh.points).copy() + \
                             float(self.deformation_scale_spin.value()) * vectors
-                alignment = self._alignment(result)             # the same slice move as for the LV
-                if alignment is not None:
-                    mesh.points = apply_slice_alignment(mesh.points, alignment)
                 if result == "B" and offset is not None and np.any(offset):
                     mesh.points = np.asarray(mesh.points).copy() + offset  # moves with its LV
                 colour = PART_COLOURS[(part, result)]
