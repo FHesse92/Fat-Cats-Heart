@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - FCN segmentation
+VentricleAI - FCN segmentation
 ==========================================
 Segments every short-axis cine image with the model chosen on the tab and writes one 3D grid
 per cardiac phase (labels: 0 background, 1 myocardium, 2 LV cavity):
