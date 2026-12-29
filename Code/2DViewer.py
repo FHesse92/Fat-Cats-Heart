@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - DICOM slices vs segmentation results
+VentricleAI - DICOM slices vs segmentation results
 ==============================================================
 Shows the original DICOM slice beside the segmentation overlay of Result A and, when a second
 result exists, Result B - plus a panel with both outlines on the same image and Dice scores

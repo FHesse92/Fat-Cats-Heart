@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - re-organise raw CMRI images
+VentricleAI - re-organise raw CMRI images
 =====================================================
 Copies raw DICOM files into SAX / LAX (2Ch, 3Ch, 4Ch) / FLOW / MAPPING / DERIVED folders,
 grouping SAX and flow images into Phase_XX folders by TriggerTime rank, and writes

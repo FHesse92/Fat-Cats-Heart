@@ -1,5 +1,5 @@
 """
-Fat Cat's Heart - 3D viewer
+VentricleAI - 3D viewer
 ===================================
 Signed-distance-field mesh of the LV wall or cavity, or the RV wall or cavity, coloured by
 displacement or Green-Lagrange strain, with phase playback, VTP mesh export and MP4 export.
@@ -294,9 +294,46 @@ def strain_box(ed_phase_data, margin=STRAIN_BAND_VOXELS):
     return box
 
 
+def wall_filled_radial_strain(radial_pct, inner, outer, wall, x, y, z, lower=0.35, upper=0.65):
+    """Radial strain that means the wall's thickening on BOTH surfaces.
+    Right at the borders the strain is mixed with the cavity (which shrinks, so strongly negative) and with the
+    outside of the heart (no strain), so a surface point would show that mix and not the wall. Here the value is read
+    from the middle of the wall only (the part between `lower` and `upper` of the way from the cavity to the outside,
+    measured in the slice), and every voxel takes the value of the nearest such middle voxel. The two surfaces then
+    show the same thickening. A slice without a middle part (no wall) takes it from the nearest slice that has one.
+    Returns the filled field (same shape), or the input when there is no wall."""
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+    inner = np.asarray(inner, dtype=bool)
+    heart = inner | np.asarray(outer, dtype=bool)
+    wall = np.asarray(wall, dtype=bool) & heart & ~inner
+    if wall.sum() < 30:
+        return radial_pct
+    spacing = calculate_voxel_spacing(x, y, z)                 # (slice, row, column) in mm
+    in_plane = (float(spacing[1]), float(spacing[2]))
+    middle = np.zeros_like(wall)
+    for k in range(wall.shape[0]):
+        if wall[k].sum() < 10:
+            continue
+        to_cavity = distance_transform_edt(~inner[k], sampling=in_plane)
+        to_outside = distance_transform_edt(heart[k], sampling=in_plane)
+        depth = to_cavity / np.maximum(to_cavity + to_outside, 1e-6)
+        for low, high in ((lower, upper), (0.2, 0.8), (0.0, 1.0)):
+            band = wall[k] & (depth >= low) & (depth <= high)
+            if band.sum() >= 10:
+                middle[k] = band
+                break
+    if not middle.any():
+        return radial_pct
+    nearest = distance_transform_edt(~middle, sampling=tuple(float(v) for v in spacing),
+                                     return_distances=False, return_indices=True)
+    filled = np.asarray(radial_pct)[tuple(nearest)].astype(np.float32)
+    filled = gaussian_filter(filled, sigma=(0.0, 1.0, 1.0), mode="nearest")     # in the slice only
+    return filled.astype(np.float32)
+
+
 def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
                                        displacement_sign=1.0,
-                                       smoothing_sigma=0.75, crop=True):
+                                       smoothing_sigma=0.75, crop=True, wall_radial=True):
     """Calculate LV radial, circumferential and longitudinal Green-Lagrange strain.
 
     The ED cavity centerline defines the local long axis. Radial points from
@@ -359,6 +396,12 @@ def calculate_anatomical_strain_fields(displacement_data, ed_phase_data,
     fields["Strain_Radial_pct"] = np.einsum(
         "...i,...ij,...j->...", radial, tensor, radial
     ).astype(np.float32) * 100.0
+    if wall_radial:                     # the same thickening on the inner and the outer surface
+        def part(name):
+            arr = np.asarray(ed_phase_data[name] if name in ed_phase_data else ed_phase_data["outer"], dtype=bool)
+            return arr[box] if box is not None else arr
+        fields["Strain_Radial_pct"] = wall_filled_radial_strain(
+            fields["Strain_Radial_pct"], part("inner"), part("outer"), part("myocardium"), x, y, z)
     fields["Strain_Circumferential_pct"] = np.einsum(
         "...i,...ij,...j->...", circumferential, tensor, circumferential
     ).astype(np.float32) * 100.0
