@@ -1,5 +1,5 @@
 """
-VentricleAI - displacement (polar mapping or feature tracking)
+Fat Cat's Heart - displacement (polar mapping or feature tracking)
 ============================================================
 Computes how the left ventricle moves from the end-diastolic (ED) phase to every other phase, and saves
 lv_displacement.npz beside each phase's lv_3d_grid.npz: a forward ED->phase field on the ED grid and
