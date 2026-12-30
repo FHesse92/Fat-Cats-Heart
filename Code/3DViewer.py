@@ -1,5 +1,5 @@
 """
-VentricleAI - 3D viewer
+CavumAI - 3D viewer
 ===================================
 Signed-distance-field mesh of the LV wall or cavity, or the RV wall or cavity, coloured by
 displacement or Green-Lagrange strain, with phase playback, VTP mesh export and MP4 export.

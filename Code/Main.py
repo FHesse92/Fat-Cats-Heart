@@ -1,5 +1,5 @@
 """
-VentricleAI - MAIN
+CavumAI - MAIN
 ======================
 Launcher, main window and the code every step shares. Run this file:
 
@@ -69,7 +69,7 @@ from PyQt5.QtWidgets import (
 )
 
 
-APP_NAME = "VentricleAI"
+APP_NAME = "CavumAI"
 
 
 _BASE = r"E:\users\fhe5\Projects\PersonalResearch_Dreams\CardiovascularResearch"
@@ -244,7 +244,7 @@ class Context(QObject):
 
     def __init__(self):
         super().__init__()
-        self.qs = QSettings("VentricleAI", "VentricleAI")
+        self.qs = QSettings("CavumAI", "CavumAI")
         for key, default in DEFAULTS.items():
             setattr(self, key, str(self.qs.value(key, default)))
 
@@ -1196,7 +1196,7 @@ def check_box_style():
     try:
         import tempfile
         from PyQt5.QtGui import QColor, QPainter, QPen
-        folder = Path(tempfile.gettempdir()) / "VentricleAI"
+        folder = Path(tempfile.gettempdir()) / "CavumAI"
         folder.mkdir(parents=True, exist_ok=True)
         images = {}
         for name, colour in (("tick", "#a85200"), ("tick_off", "#9b8f8f")):
@@ -2059,7 +2059,7 @@ def main():
         # Own taskbar identity, so Windows shows the heart icon instead of the Python icon.
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VentricleAI.App")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CavumAI.App")
         except Exception:  # noqa: BLE001
             pass
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
